@@ -1,9 +1,9 @@
 import AppKit
-import ServiceManagement
 import ShrugCore
 import ShrugDaemon
 
-/// The menu bar icon: lock state, whether the bucket is up to date, links needing attention.
+/// The menu bar icon: lock state and how many things need you. What it and its menu show is
+/// worked out by `StatusMenu`.
 final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let engine: Engine
     var item: NSStatusItem!
@@ -55,72 +55,46 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Icon
 
+    /// The lock, open or closed, and after it how many things need you (nothing when none do).
     func refreshIcon() {
         let s = engine.status()
+        let shown = StatusMenu(s)
         let symbol = s.unlocked ? "lock.open.fill" : "lock.fill"
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: s.unlocked ? "Shrug unlocked" : "Shrug locked")
         image?.isTemplate = true
         item.button?.image = image
-        let attention = s.waiting + s.links.filter { $0.state != "ok" }.count
-        item.button?.title = attention > 0 ? " \(attention)" : ""
+        item.button?.title = shown.count > 0 ? " \(shown.count)" : ""
         item.button?.imagePosition = .imageLeading
-        item.button?.toolTip = headline(s)
-    }
-
-    func headline(_ s: StatusInfo) -> String {
-        if !s.setUp { return "Shrug: not set up" }
-        return s.unlocked ? "Shrug: unlocked" : "Shrug: locked"
-    }
-
-    func storageLine(_ s: StatusInfo) -> String {
-        if let p = s.problem { return p }
-        if s.online == false { return s.waiting > 0 ? "Offline, \(s.waiting) waiting to upload" : "Offline" }
-        if s.waiting > 0 { return "\(s.waiting) waiting to upload" }
-        return s.online == nil ? "Not checked yet" : "Up to date"
+        item.button?.toolTip = shown.tooltip
     }
 
     // MARK: - Menu
 
+    /// Draws the lines `StatusMenu` works out, then the login item and Quit.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let s = engine.status()
-        menu.addItem(disabled(headline(s)))
-        if !s.mounted { menu.addItem(disabled("The Shrug folder isn't mounted")) }
-        if let problem = s.disk?.problem { menu.addItem(disabled("ShrugDisk: \(problem)")) }
-        if s.unlocked {
-            menu.addItem(disabled(storageLine(s)))
-            if let p = s.profile { menu.addItem(disabled("Profile: \(p)")) }
-            if let here = s.trustedHere { menu.addItem(disabled("Trusted network: \(here)")) }
-            let broken = s.links.filter { $0.state != "ok" }
-            if !broken.isEmpty {
-                menu.addItem(.separator())
-                menu.addItem(disabled("Links needing attention:"))
-                for l in broken.prefix(8) { menu.addItem(disabled("  \(l.path): \(l.state)")) }
+        for line in StatusMenu(engine.status()).lines {
+            switch line {
+            case .separator: menu.addItem(.separator())
+            case .info(let text): menu.addItem(disabled(text))
+            case .text(let short, let full):
+                let chosen = action(short, #selector(showText(_:)))
+                chosen.representedObject = full
+                menu.addItem(chosen)
+            case .notice(let short, let full):
+                let chosen = action(short, #selector(readNotice(_:)))
+                chosen.representedObject = full
+                menu.addItem(chosen)
+            case .action(let title, let what): menu.addItem(action(title, selector(what)))
             }
-            for n in s.notices.suffix(3) { menu.addItem(disabled(n)) }
         }
         menu.addItem(.separator())
-        if s.setUp {
-            if s.unlocked {
-                menu.addItem(action("Lock Now", #selector(lockNow)))
-                if let here = s.trustedHere {
-                    menu.addItem(action("Stop Trusting \(here)", #selector(untrustNetwork)))
-                } else {
-                    menu.addItem(action("Trust This Network…", #selector(trustNetwork)))
-                }
-            } else {
-                menu.addItem(action("Unlock" + (s.touchID ? "" : "…"), #selector(unlockTouchID)))
-                if s.touchID { menu.addItem(action("Unlock with Password…", #selector(unlockPassword))) }
-            }
-            menu.addItem(action("Open Shrug Folder", #selector(openFolder)))
-            if s.disk?.open == true { menu.addItem(action("Open ShrugDisk", #selector(openDisk))) }
-        } else {
-            menu.addItem(disabled("Run ./setup in the repo folder"))
+        // Only the installed app can open at login.
+        if let on = engine.opensAtLogin {
+            let login = action("Open at Login", #selector(toggleLogin(_:)))
+            login.state = on ? .on : .off
+            menu.addItem(login)
         }
-        menu.addItem(.separator())
-        let login = action("Open at Login", #selector(toggleLogin))
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
         menu.addItem(action("Quit Shrug", #selector(quit)))
     }
 
@@ -134,6 +108,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
         i.target = self
         return i
+    }
+
+    func selector(_ action: StatusMenu.Action) -> Selector {
+        switch action {
+        case .lock: #selector(lockNow)
+        case .unlock: #selector(unlockTouchID)
+        case .unlockWithPassword: #selector(unlockPassword)
+        case .trustNetwork: #selector(trustNetwork)
+        case .stopTrusting: #selector(untrustNetwork)
+        case .openFolder: #selector(openFolder)
+        case .openDisk: #selector(openDisk)
+        }
     }
 
     // MARK: - Actions
@@ -245,16 +231,22 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(engine.paths.disk)
     }
 
-    @objc func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            alert("Could not change login item: \(error.localizedDescription)")
-        }
+    /// Turns opening at login the other way from the check mark it was chosen with.
+    @objc func toggleLogin(_ sender: NSMenuItem) {
+        let on = sender.state == .off
+        background { _ = try self.engine.openAtLogin(on) }
+    }
+
+    /// A problem chosen in the menu: its whole text.
+    @objc func showText(_ sender: NSMenuItem) {
+        alert(sender.representedObject as? String ?? sender.title)
+    }
+
+    /// A notice chosen in the menu: its whole text, and then it's gone, read.
+    @objc func readNotice(_ sender: NSMenuItem) {
+        guard let note = sender.representedObject as? String else { return }
+        alert(note)
+        background { self.engine.readNotice(note) }
     }
 
     @objc func quit() { NSApp.terminate(nil) }

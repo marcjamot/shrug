@@ -20,8 +20,10 @@ final class IPCServer {
         self.engine = engine
     }
 
-    func start() throws {
+    /// `beforeAccepting` runs once the socket is taken, before any request is handled.
+    func start(beforeAccepting: () -> Void = {}) throws {
         let fd = try UnixSocket.listen(socketPath)
+        beforeAccepting()
         acceptor = try AcceptLoop(listening: fd, name: "shrug.ipc") { [weak self] client in
             guard let self else { close(client); return }
             self.accepted(client)
@@ -59,14 +61,19 @@ final class IPCServer {
                 self.open -= 1
                 self.lock.unlock()
             }
-            guard let line = UnixSocket.readLine(client, limit: IPCServer.requestLimit) else { return }
+            guard var line = UnixSocket.readLine(client, limit: IPCServer.requestLimit) else { return }
+            // It may hold the Shrug password or the bucket's secret: overwritten once read.
+            let decoded = try? JSONFile.decode(IPCRequest.self, from: line)
+            Wipe.data(&line)
             let response: IPCResponse
-            if let request = try? JSONFile.decode(IPCRequest.self, from: line) {
+            if let request = decoded {
                 response = self.engine.handle(request)
             } else {
                 response = IPCResponse(ok: false, message: "Bad request")
             }
             try? UnixSocket.send(response, to: client)
+            // Only once answered: stopping closes the socket and ends the process.
+            if decoded?.cmd == "quit" { self.engine.onQuit?() }
         }.start()
     }
 }
@@ -77,9 +84,6 @@ extension Engine {
         func outcome(_ o: Outcome) -> IPCResponse {
             switch o {
             case .done(let m): return ok(m)
-            case .collisions(let paths):
-                return IPCResponse(ok: false, message: "Both this Mac and Shrug have a file there", code: "collisions",
-                                   list: paths)
             case .confirm(let links):
                 return IPCResponse(ok: false, message: links.map { "\($0.path) -> \($0.target)" }.joined(separator: "\n"),
                                    code: "confirm-links", list: links.map(\.path))
@@ -107,10 +111,10 @@ extension Engine {
                 disk.settle()
                 return IPCResponse(ok: true, message: "Set up and unlocked", list: names)
             case "use":
-                return outcome(try use(a["name"], choices: Engine.choices(a), approve: Engine.approvals(a)))
+                return outcome(try use(a["name"], approve: Engine.approvals(a)))
             case "add":
                 let cls = a["class"].flatMap(FileClass.init(rawValue:))
-                return outcome(try add(path: a["path"] ?? "", target: a["target"], cls: cls, choices: Engine.choices(a)))
+                return outcome(try add(path: a["path"] ?? "", target: a["target"], cls: cls))
             case "remove":
                 return ok(try remove(path: a["path"] ?? ""))
             case "links":
@@ -119,6 +123,21 @@ extension Engine {
                 return ok(try trust(name: a["name"], password: a["password"]))
             case "untrust":
                 return ok(try untrust(name: a["name"]))
+            case "notices":
+                try requireUnlocked("unlock to see the notices")
+                guard a["clear"] == "1" else {
+                    let notes = stateCopy()?.notices ?? []
+                    return ok(notes.isEmpty ? "No notices." : notes.joined(separator: "\n"))
+                }
+                let cleared = clearNotices()
+                guard !cleared.isEmpty else { return ok("No notices to clear.") }
+                let head = cleared.count == 1 ? "Cleared 1 notice:" : "Cleared \(cleared.count) notices:"
+                return ok(([head] + cleared.map { "  " + $0 }).joined(separator: "\n"))
+            case "login":
+                guard let set = a["set"] else { return ok(loginItem.state) }
+                return ok(try openAtLogin(set == "on"))
+            case "quit":
+                return ok("Quitting") // and then the app stops (see `accepted`)
             default:
                 return IPCResponse(ok: false, message: "Unknown command '\(r.cmd)'")
             }
@@ -149,19 +168,12 @@ extension Engine {
         return (config, creds)
     }
 
-    /// "choices" is JSON: {"~/.ssh/config": "mine"}.
-    static func choices(_ a: [String: String]) -> [String: Choice] {
-        guard let json = a["choices"], let raw = try? JSONFile.decode([String: String].self, from: Data(json.utf8)) else {
-            return [:]
-        }
-        return raw.compactMapValues(Choice.init(rawValue:))
-    }
-
     /// While locked, nothing that could name a file.
     public func status() -> StatusInfo {
         var base = StatusInfo(setUp: paths.isSetUp, unlocked: isUnlocked, touchID: touchID.isEnrolled, mounted: mounted,
                               mount: paths.mount.path)
         base.disk = disk.status(unlocked: false)
+        base.opensAtLogin = opensAtLogin
         guard let st = stateCopy(), let store = store else { return base }
         var info = base
         info.device = st.deviceName

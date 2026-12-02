@@ -83,6 +83,11 @@ public final class EncryptedFile {
         let fd = Darwin.open(url.path, writable ? O_RDWR : O_RDONLY)
         guard fd >= 0 else { throw ShrugError("Cannot open \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
         self.fd = fd
+        // Shorter than what comes before the content: cut short, not empty.
+        var st = stat()
+        guard fstat(fd, &st) == 0, Int64(st.st_size) >= base else {
+            throw ShrugError("\(url.lastPathComponent) is cut short (damaged file)")
+        }
         let size = encryptedSize
         if size == 0 { return } // no content yet: the header is written on first write
         guard size >= Int64(EncFormat.headerSize) else { throw ShrugError("\(url.lastPathComponent) is not a Shrug file") }
@@ -120,12 +125,13 @@ public final class EncryptedFile {
         for index in 0..<chunkCount { _ = try readChunk(index) }
     }
 
-    /// Copies the content into a new file at `url`, after `prefix`, under a fresh file id.
-    public func reencrypt(to url: URL, prefix: Data) throws -> EncryptedFile {
+    /// Copies the content into a new file at `url`, after `prefix`, under a fresh file id: sealed
+    /// with `master` if given, or else with the key this file is sealed with.
+    public func reencrypt(to url: URL, prefix: Data, master newMaster: SymmetricKey? = nil) throws -> EncryptedFile {
         guard FileManager.default.createFile(atPath: url.path, contents: prefix, attributes: [.posixPermissions: 0o600]) else {
             throw ShrugError("Cannot create \(url.lastPathComponent)")
         }
-        let copy = try EncryptedFile(url: url, master: master, writable: true, base: Int64(prefix.count))
+        let copy = try EncryptedFile(url: url, master: newMaster ?? master, writable: true, base: Int64(prefix.count))
         for index in 0..<chunkCount { try copy.writeChunk(index, try readChunk(index)) }
         return copy
     }

@@ -5,7 +5,10 @@ import XCTest
 /// Stands in for Touch ID: the test decides what each prompt answers.
 final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
     private let lock = NSLock()
+    /// The keys, masked: like the chip's copy, they are not in the process's memory as such.
     private var secret: Data?
+    /// The copy was made before the Mac last restarted, so it no longer counts (as in TouchIDStore).
+    private var earlierStart = false
     private var reasons: [String] = []
     private var answer: () throws -> Void = {}
     private var hold: DispatchSemaphore?
@@ -33,12 +36,20 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
     var isEnrolled: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return secret != nil
+        return secret != nil && !earlierStart
+    }
+
+    /// The Mac restarts: the copy stays, made in an earlier start.
+    func restartMac() {
+        lock.lock()
+        earlierStart = true
+        lock.unlock()
     }
 
     func enroll(secret: Data) throws {
         lock.lock()
-        self.secret = secret
+        self.secret = Data(secret.map { $0 ^ Masked.mask })
+        earlierStart = false
         lock.unlock()
     }
 
@@ -50,7 +61,9 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         _ = hold?.wait(timeout: .now() + 5)
         try answer()
         guard let secret else { throw TouchIDError.invalidated }
-        return secret
+        var plain = Data(count: secret.count)
+        plain.withUnsafeMutableBytes { out in for (i, b) in secret.enumerated() { out[i] = b ^ Masked.mask } }
+        return plain
     }
 
     func remove() {
@@ -169,6 +182,32 @@ final class TouchIDTests: ShrugTestCase {
         guard case .failure(.acces) = a.fs.lookup(3, "key") else { return XCTFail("refused") }
         XCTAssertFalse(a.engine.isUnlocked)
         XCTAssertEqual(touch.prompts, [])
+    }
+
+    /// "Password after restart, then fingerprint."
+    func testAfterTheMacRestartsThePasswordUnlocksOnceThenTheFingerprintAgain() throws {
+        let (a, touch) = try lockedMac() // set up with the password
+        try a.engine.unlock(password: nil)
+        XCTAssertEqual(touch.prompts.count, 1, "the fingerprint unlocks")
+        a.engine.lockNow("test")
+
+        touch.restartMac()
+        let b = Mac(root, "a", clock: time, touchID: touch, chip: a.chip) // Shrug starts again with the Mac
+        XCTAssertFalse(b.engine.status().touchID, "the menu bar and shrug status don't offer the fingerprint")
+        XCTAssertThrowsError(try b.engine.unlock(password: nil)) { XCTAssertTrue(self.isPasswordNeeded($0)) }
+        XCTAssertEqual(b.engine.handle(IPCRequest("remove", ["path": "/x"])).code, "password-needed")
+        guard case .failure(.acces) = b.fs.lookup(3, "key") else { return XCTFail("a program waits for the password") }
+        XCTAssertEqual(touch.prompts.count, 1, "no fingerprint prompt for the copy from before the restart")
+
+        try b.engine.unlock(password: password)
+        XCTAssertTrue(b.engine.isUnlocked)
+        XCTAssertTrue(touch.isEnrolled, "the password made a new copy")
+        b.engine.lockNow("test")
+        XCTAssertTrue(b.engine.status().touchID)
+        try b.engine.unlock(password: nil)
+        XCTAssertTrue(b.engine.isUnlocked)
+        XCTAssertEqual(touch.prompts.count, 2, "the fingerprint unlocks again")
+        XCTAssertEqual(try b.text("synced/key"), "secret")
     }
 
     func testPromptsShowFileNamesSafely() throws {

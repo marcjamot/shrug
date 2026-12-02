@@ -96,7 +96,7 @@ struct LocalUpgrade {
     let localKey: SymmetricKey
 
     func state() throws -> [String: Any] {
-        guard let plain = try SealedFile.state.read(paths, key: localKey) else { throw ShrugError("This Mac's Shrug settings are missing") }
+        guard let plain = try SealedFile.state.read(paths, key: localKey) else { throw ShrugError(SealedFile.bothMissing) }
         return try LocalUpgrade.object(plain)
     }
 
@@ -104,9 +104,11 @@ struct LocalUpgrade {
         try SealedFile.state.write(LocalUpgrade.data(state), paths, key: localKey)
     }
 
-    /// Nil before anything was ever saved in ~/Shrug.
-    func index() throws -> [String: Any]? {
-        try SealedFile.index.read(paths, key: localKey).map(LocalUpgrade.object)
+    /// Nil before anything was ever saved in ~/Shrug, and for an index that doesn't open: the
+    /// store sets that one aside and rebuilds the list of files (see SavedIndex).
+    func index() -> [String: Any]? {
+        guard let plain = try? SealedFile.index.read(paths, key: localKey) else { return nil }
+        return try? LocalUpgrade.object(plain)
     }
 
     func writeIndex(_ index: [String: Any]) throws {
@@ -143,7 +145,7 @@ enum Format3 {
         var state = try files.state()
         state["profileETag"] = nil
         try files.writeState(state)
-        guard var index = try files.index() else { return }
+        guard var index = files.index() else { return }
         index["version"] = nil
         if var entries = index["entries"] as? [String: [String: Any]] {
             for path in entries.keys { entries[path]?["etag"] = nil }
@@ -197,7 +199,7 @@ enum Format4 {
     /// with their content: a new one only lasts until Shrug locks (see `Store.isAppleDouble`).
     /// Any that reached the bucket stay: that never happened with Shrug's own uploads.
     static func local(_ files: LocalUpgrade) throws {
-        guard var index = try files.index() else { return } // nothing saved yet: the store starts both
+        guard var index = files.index() else { return } // nothing saved yet, or damaged: the store starts both
         var entries = index["entries"] as? [String: [String: Any]] ?? [:]
         for (path, e) in entries where Store.isAppleDouble(Store.name(path)) && e["version"] == nil {
             let kind = e["kind"] as? String

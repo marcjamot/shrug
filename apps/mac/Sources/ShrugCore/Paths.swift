@@ -43,13 +43,19 @@ public struct ShrugPaths: Sendable {
     /// The vault keyring copy and this Mac's local key, both password-wrapped, and sealed by
     /// the security chip when there is one.
     public var keyringFile: URL { state.appendingPathComponent("keyring.json") }
+    /// The second copy of keyring.json, the same bytes, written right after (see TwoCopies).
+    public var keyringCopy: URL { state.appendingPathComponent("keyring.copy.json") }
     public var touchIDFile: URL { state.appendingPathComponent("touchid.json") }
     /// Settings, credentials, profile and links: encrypted with the local key.
     public var stateFile: URL { state.appendingPathComponent("state.enc") }
+    /// The second copy of the settings, the same bytes, written right after (see TwoCopies).
+    public var stateCopy: URL { state.appendingPathComponent("state.copy.enc") }
     /// What's in ~/Shrug: encrypted with the local key.
     public var indexFile: URL { state.appendingPathComponent("index.enc") }
     /// The changes to the index since it was last written whole: encrypted with the local key.
     public var journalFile: URL { state.appendingPathComponent("index.journal") }
+    /// An index.enc that didn't open, set aside rather than deleted (see SavedIndex).
+    public var damagedIndexFile: URL { state.appendingPathComponent("index.enc.damaged") }
     /// Local copies of synced/ and remote/ files, named by their (random-looking) bucket key.
     public var objectStore: URL { state.appendingPathComponent("store/objects") }
     /// local/ files, named by random ids.
@@ -60,7 +66,11 @@ public struct ShrugPaths: Sendable {
     public var diskImage: URL { state.appendingPathComponent("disk.sparsebundle") }
     public var logFile: URL { state.appendingPathComponent("shrug.log") }
 
-    public var isSetUp: Bool { FileManager.default.fileExists(atPath: keyringFile.path) }
+    /// Either copy of the keys file is enough: setting up again would make a new local key, and
+    /// lose what the old one opens.
+    public var isSetUp: Bool {
+        FileManager.default.fileExists(atPath: keyringFile.path) || FileManager.default.fileExists(atPath: keyringCopy.path)
+    }
 
     /// `~/x` -> absolute URL under `home`.
     public func expand(_ path: String) -> URL {

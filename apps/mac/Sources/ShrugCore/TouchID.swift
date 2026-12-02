@@ -5,8 +5,9 @@ import Security
 
 /// Why Touch ID didn't hand over the keys.
 public enum TouchIDError: Error, CustomStringConvertible {
-    /// You chose "Use Shrug Password…", or Touch ID can't be used right now (no sensor in
-    /// reach, too many failed tries): the Shrug password is the way in.
+    /// You chose "Use Shrug Password…", Touch ID can't be used right now (no sensor in reach,
+    /// too many failed tries), or the Mac restarted since the copy was made: the Shrug password
+    /// is the way in.
     case usePassword(String)
     /// This copy can never open again (the fingerprints changed since it was made, or it's
     /// damaged). The Shrug password makes a new one.
@@ -26,6 +27,7 @@ public enum TouchIDError: Error, CustomStringConvertible {
 
 /// A copy of the vault keys that only a fingerprint can open.
 public protocol TouchIDKeyStore {
+    /// Whether there's a copy a fingerprint may open now. False means the Shrug password.
     var isEnrolled: Bool { get }
     func enroll(secret: Data) throws
     /// Shows the Touch ID prompt with `reason` ("Shrug is trying to <reason>"). Blocks until
@@ -37,6 +39,9 @@ public protocol TouchIDKeyStore {
 /// Keeps a copy of the vault keys that only this Mac's Secure Enclave can open, and only
 /// after a fingerprint enrolled when the copy was made. The Mac's own password never opens it:
 /// without a fingerprint, only the full Shrug password works.
+///
+/// The copy counts only until the Mac restarts: the first unlock after a restart takes the
+/// Shrug password, which makes a new copy.
 public struct TouchIDStore: TouchIDKeyStore {
     struct Blob: Codable {
         var seKey: String
@@ -46,23 +51,37 @@ public struct TouchIDStore: TouchIDKeyStore {
         /// Which rule guards the key (see `policy`). Copies from before it was recorded also
         /// opened with the Mac password, so they're never used.
         var policy: Int?
+        /// The start of the Mac the copy was made in (see BootSession). Copies from before it
+        /// was recorded count as made in an earlier one. Someone who can edit this file could
+        /// set it to the current start; they would still need the fingerprint.
+        var boot: String?
+
+        /// Made under the current rule, in `start`.
+        func usable(in start: String?) -> Bool {
+            policy == TouchIDStore.policy && start != nil && boot == start
+        }
     }
 
     /// 2: the enrolled fingerprints only (biometryCurrentSet), no Mac password.
     static let policy = 2
 
     public let url: URL
+    let boot: BootSession
     static let info = Data("shrug-touchid-v1".utf8)
 
-    public init(url: URL) { self.url = url }
+    public init(url: URL, boot: BootSession = .system) {
+        self.url = url
+        self.boot = boot
+    }
 
     public static var available: Bool {
         SecureEnclave.isAvailable && ProcessInfo.processInfo.environment["SHRUG_NO_TOUCHID"] == nil
     }
 
-    /// Whether the file is a copy made under the current rule (it may still fail to open).
+    /// Whether the file is a copy made under the current rule since the Mac last started (it may
+    /// still fail to open).
     public var hasCurrentCopy: Bool {
-        (try? JSONFile.load(Blob.self, from: url))?.policy == TouchIDStore.policy
+        (try? JSONFile.load(Blob.self, from: url))?.usable(in: boot.current()) ?? false
     }
 
     public var isEnrolled: Bool { TouchIDStore.available && hasCurrentCopy }
@@ -75,27 +94,26 @@ public struct TouchIDStore: TouchIDKeyStore {
         guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .biometryCurrentSet], &error)
         else { throw ShrugError("Cannot create Touch ID access control") }
-        let seKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
-        let ephemeral = P256.KeyAgreement.PrivateKey()
-        let shared = try ephemeral.sharedSecretFromKeyAgreement(with: seKey.publicKey)
-        let kek = shared.hkdfDerivedSymmetricKey(
-            using: SHA256.self, salt: Data(), sharedInfo: TouchIDStore.info, outputByteCount: 32)
-        let sealed = try ShrugCrypto.seal(secret, key: kek, aad: TouchIDStore.info)
+        let box = try EnclaveBox.seal(secret, access: access, label: TouchIDStore.info)
         let blob = Blob(
-            seKey: seKey.dataRepresentation.base64EncodedString(),
-            ephemeral: ephemeral.publicKey.rawRepresentation.base64EncodedString(),
-            sealed: sealed.base64EncodedString(),
+            seKey: box.key.base64EncodedString(),
+            ephemeral: box.ephemeral.base64EncodedString(),
+            sealed: box.sealed.base64EncodedString(),
             created: Date(),
-            policy: TouchIDStore.policy)
+            policy: TouchIDStore.policy,
+            boot: boot.current())
         try JSONFile.save(blob, to: url)
     }
 
     public func unlock(reason: String, timeout: TimeInterval = 60) throws -> Data {
         guard TouchIDStore.available else { throw TouchIDError.usePassword("Touch ID is not available") }
-        guard let blob = try? JSONFile.load(Blob.self, from: url), blob.policy == TouchIDStore.policy,
-              let seData = Data(base64Encoded: blob.seKey),
-              let ephData = Data(base64Encoded: blob.ephemeral),
-              let sealed = Data(base64Encoded: blob.sealed)
+        guard let blob = try? JSONFile.load(Blob.self, from: url), blob.policy == TouchIDStore.policy
+        else { throw TouchIDError.invalidated }
+        // Before anything that could show a prompt.
+        guard blob.usable(in: boot.current()) else {
+            throw TouchIDError.usePassword("this is the first unlock since the Mac restarted")
+        }
+        guard let box = EnclaveBox(key: blob.seKey, ephemeral: blob.ephemeral, sealed: blob.sealed)
         else { throw TouchIDError.invalidated }
 
         // Asking for the fingerprint first gives clear answers (fallback, cancel, lockout) and
@@ -117,13 +135,7 @@ public struct TouchIDStore: TouchIDKeyStore {
         }
         if let error = failure.error { throw TouchIDStore.classify(error) }
         do {
-            let seKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(
-                dataRepresentation: seData, authenticationContext: context)
-            let shared = try seKey.sharedSecretFromKeyAgreement(
-                with: P256.KeyAgreement.PublicKey(rawRepresentation: ephData))
-            let kek = shared.hkdfDerivedSymmetricKey(
-                using: SHA256.self, salt: Data(), sharedInfo: TouchIDStore.info, outputByteCount: 32)
-            return try ShrugCrypto.open(sealed, key: kek, aad: TouchIDStore.info)
+            return try box.open(label: TouchIDStore.info, context: context)
         } catch {
             // The fingerprint was fine, so the key itself is gone: the enrolled fingers changed.
             throw TouchIDError.invalidated
@@ -146,6 +158,24 @@ public struct TouchIDStore: TouchIDKeyStore {
 
     public func remove() {
         try? FileManager.default.removeItem(at: url)
+    }
+}
+
+/// Where the Touch ID copy asks which start of the Mac this is, so tests can answer instead of macOS.
+public struct BootSession: Sendable {
+    /// Nil when macOS doesn't say.
+    public let current: @Sendable () -> String?
+
+    public init(_ current: @escaping @Sendable () -> String?) { self.current = current }
+
+    /// A new one each time the Mac starts; the same through sleep, logout and app restarts.
+    /// (kern.boottime would move when the clock is set.)
+    public static let system = BootSession {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
+        return String(cString: bytes)
     }
 }
 

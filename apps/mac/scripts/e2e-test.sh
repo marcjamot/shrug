@@ -39,12 +39,32 @@ DISK1="$T/home1/ShrugDisk"
 DISK2="$T/home2/ShrugDisk"
 status1_has() { ctl1 status | grep -q "$1"; }
 status2_has() { ctl2 status | grep -q "$1"; }
+# Status (or the links) answers, without that line.
+status1_lacks() { local s; s=$(ctl1 status) && ! grep -q -- "$1" <<<"$s"; }
+status2_lacks() { local s; s=$(ctl2 status) && ! grep -q -- "$1" <<<"$s"; }
+links1_lack() { local s; s=$(ctl1 links) && ! grep -q -- "$1" <<<"$s"; }
 answers() { local input=$1; shift; printf '%b' "$input" | "$@"; }
+# says "text" shrug ...: works, and prints exactly that.
+says() { local want=$1 out; shift; out=$("$@" </dev/null 2>/dev/null) && [ "$out" = "$want" ]; }
+# refuses "text" shrug ...: exits 1 with that text on stderr, having printed or asked nothing.
+refuses() { local want=$1 out rc; shift; out=$("$@" </dev/null 2>"$T/stderr"); rc=$?; [ "$rc" = 1 ] && [ -z "$out" ] && grep -qF -- "$want" "$T/stderr"; }
+# rename(2), as mv does first: without mv's copy-and-delete when a move is refused.
+rename() { python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"; }
+# Status while locked answers, and names no file, link, Mac or profile.
+locked_status1_names_nothing() { local s; s=$(ctl1 status) && grep -q "Unlock to see more" <<<"$s" && ! grep -q -e id_e2e -e mac1 -e "Mac:" -e "Profile:" -e "Links:" <<<"$s"; }
 no_names_on_disk() { ! grep -rqa -e id_e2e -e drop.txt -e "PRIVATE KEY" "$1"; }
 
+# True once the process has exited, if that's within that many seconds.
+stopped_within() { local pid=$1 secs=$2; for _ in $(seq 1 $((secs * 10))); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+# How many times this Mac's app has said it stopped.
+stops() { grep -c ' stopped$' "$1/shrug.log" 2>/dev/null || true; }
+
 cleanup() {
-  [ -n "$D1" ] && kill "$D1" 2>/dev/null
-  [ -n "$D2" ] && kill "$D2" 2>/dev/null
+  # An app that doesn't stop when asked is killed, so that cleaning up never hangs on it.
+  for pid in $D1 $D2; do
+    kill "$pid" 2>/dev/null
+    stopped_within "$pid" 15 || kill -9 "$pid" 2>/dev/null
+  done
   wait 2>/dev/null
   for m in "$T/mnt1" "$T/mnt2"; do
     if mounted "$m"; then /usr/sbin/diskutil unmount force "$m" >/dev/null 2>&1; fi
@@ -126,14 +146,35 @@ check "a file that was open can't be read any more" refused sh -c 'cat <&3'
 check "nor one that was read just before" refused cat "$T/mnt1/local/mine.txt"
 exec 3<&-
 check "status says locked" status1_has "Shrug:     locked"
-check "status names nothing" refused status1_has "id_e2e"
+check "status names nothing" locked_status1_names_nothing
 wait_for "the folders look empty" 3 sh -c "[ -z \"\$(ls -A '$T/mnt1/synced' '$T/mnt1/remote' '$T/mnt1/local' | grep -v ':' | tr -d '\n')\" ]"
 check "reading through the link is refused" refused cat "$T/home1/.ssh/id_e2e"
+check "a mistyped unlock option is refused" refuses "unlock has no option --pasword" ctl1 unlock --pasword
+check "...and it stays locked" status1_has "Shrug:     locked"
 check "unlock with the password" answers "$PW\n" ctl1 unlock --password
 check "readable again" grep -q 'PRIVATE KEY e2e' "$T/home1/.ssh/id_e2e"
 wait_for "the folders list their files again" 3 sh -c "ls '$T/mnt1/synced' | grep -q drop.txt && ls '$T/mnt1/local' | grep -q mine.txt"
 
-echo "4. A second Mac"
+echo "4. The command's words, and login"
+# These are refused before anything is sent to the app.
+check "a mistyped option is refused" refuses "add has no option --lcoal" ctl1 add --lcoal "$T/home1/.config/token"
+check "an extra word is refused" refuses "too many words for lock: 'now'" ctl1 lock now
+check "...and nothing locked" status1_has "Shrug:     unlocked"
+check "an option without its value is refused, asking nothing" refuses "--bucket needs a value" ctl1 setup --bucket
+check "an unknown command is refused" refuses "unknown command 'stauts'" ctl1 stauts
+check "options that can't go together are refused" refuses "--local and --remote can't go together" ctl1 add "$T/home1/.config/token" --local --remote
+no_stray_link() { links1_lack token && links1_lack lcoal && [ ! -e "$T/home1/.config" ]; }
+check "...and neither made a link" no_stray_link
+help_exits() { local code=$1 out rc; shift; out=$("$@" </dev/null 2>/dev/null); rc=$?; [ "$rc" = "$code" ] && grep -q '^Usage: shrug' <<<"$out"; }
+check "shrug alone prints the help and fails" help_exits 1 ctl1
+help_names_all() { local h w; h=$(ctl1 help) && for w in '--password' '--storage' '^  notices ' '^  login ' '^  quit '; do grep -q -e "$w" <<<"$h" || return 1; done; }
+check "shrug help works, naming --password, --storage, notices, login and quit" help_names_all
+LOGIN="Only the installed Shrug can open at login."
+check "login says only the installed Shrug can open at login" says "$LOGIN" ctl1 login
+check "...login on is refused with the same" refuses "$LOGIN" ctl1 login on
+check "...and status has no Login: line" status1_lacks "^Login:"
+
+echo "5. A second Mac"
 env "${MAC2[@]}" "$BIN/ShrugApp" --headless >"$T/daemon2.log" 2>&1 &
 D2=$!
 wait_for "second app answers" 10 ctl2 status
@@ -141,10 +182,20 @@ wait_for "second ~/Shrug mounted" 10 mounted "$T/mnt2"
 printf 'old key on mac2\n' >"$T/home2/.ssh/id_e2e"
 check "a wrong password is refused" refused answers "not the password at all\n" ctl2 setup --storage folder --path "$T/bucket" --device mac2 --profile work
 check "...and nothing is set up" test ! -e "$T/state2/keyring.json"
-# It's asked to place mac1's links here ("y"); its own ~/.ssh/id_e2e collides: "s" (keep Shrug's).
-check "setup with the password, keeping Shrug's key" answers "$PW\ny\ns\n" ctl2 setup --storage folder --path "$T/bucket" --device mac2 --profile work
-check "its key is now the link" sh -c "[ -L '$T/home2/.ssh/id_e2e' ] && grep -q 'PRIVATE KEY e2e' '$T/home2/.ssh/id_e2e'"
-check "its own file was deleted" test ! -e "$T/home2/.ssh/id_e2e.before-shrug"
+# It's asked to place mac1's links here ("y"). Its own ~/.ssh/id_e2e is in the way: it's kept as id_e2e.old.
+check "setup with the password, agreeing to the links" answers "$PW\ny\n" ctl2 setup --storage folder --path "$T/bucket" --device mac2 --profile work
+check "its key is now the link, showing Shrug's" sh -c "[ \"\$(readlink '$T/home2/.ssh/id_e2e')\" = '$T/mnt2/synced/ssh/id_e2e' ] && grep -q 'PRIVATE KEY e2e' '$T/home2/.ssh/id_e2e'"
+check "its own file is kept as id_e2e.old, as it was" sh -c "[ -f '$T/home2/.ssh/id_e2e.old' ] && [ ! -L '$T/home2/.ssh/id_e2e.old' ] && [ \"\$(cat '$T/home2/.ssh/id_e2e.old')\" = 'old key on mac2' ]"
+check "...and only once" test ! -e "$T/home2/.ssh/id_e2e.old 2"
+NOTE="moved     ~/.ssh/id_e2e to ~/.ssh/id_e2e.old (this Mac's own file, to make way for Shrug's link)"
+check "notices tells of it in full" says "$NOTE" ctl2 notices
+check "...as status does" status2_has "^Notices:"
+check "notices clear removes it, saying which" says "$(printf 'Cleared 1 notice:\n  %s' "$NOTE")" ctl2 notices clear
+check "...then there are none" says "No notices." ctl2 notices
+check "...nor any to clear" says "No notices to clear." ctl2 notices clear
+check "...and status has no Notices: line" status2_lacks "^Notices:"
+check "notices takes only clear" refuses "notices takes only clear, not 'all'" ctl2 notices all
+check "mac1's other link is placed too" sh -c "[ \"\$(readlink '$T/home2/project/.env')\" = '$T/mnt2/synced/project/env' ]"
 check "synced/ files arrived" grep -q 'PRIVATE KEY e2e' "$T/mnt2/synced/drop.txt"
 check "local/ files didn't" test ! -e "$T/mnt2/local/mine.txt"
 check "remote/ files are listed and read" cmp "$T/big.bin" "$T/mnt2/remote/big.bin"
@@ -152,7 +203,7 @@ check "an edit through a link on mac2..." sh -c "echo 'edited on mac2' >> '$T/ho
 wait_for "...reaches mac1" 20 grep -q 'edited on mac2' "$T/home1/.ssh/id_e2e"
 check "mac1 lists both Macs" status1_has "all Macs: mac1, mac2"
 
-echo "5. Offline"
+echo "6. Offline"
 ls "$T/mnt2/synced" >/dev/null
 mv "$T/bucket" "$T/bucket.away"
 check "save while offline" sh -c "echo 'written offline' > '$T/mnt1/synced/plane.txt'"
@@ -162,17 +213,63 @@ wait_for "back online, it uploads" 20 status1_has "up to date"
 wait_for "and reaches mac2" 20 grep -q 'written offline' "$T/mnt2/synced/plane.txt"
 wait_for "...where a folder listed before shows it" 3 sh -c "ls '$T/mnt2/synced' | grep -q plane.txt"
 
-echo "6. Remove a link"
+echo "7. Remove a link (on this Mac only)"
 check "remove" ctl1 remove "$T/home1/project/.env"
 check "the link is gone" test ! -e "$T/home1/project/.env"
 check "the file stays in ~/Shrug" test -e "$T/mnt1/synced/project/env"
-wait_for "...and on mac2 too" 20 test ! -e "$T/home2/project/.env"
+check "links shows it removed on this Mac" sh -c "env ${MAC1[*]} '$BIN/shrug' links | grep -q -- '--  ~/project/.env -> synced/project/env: removed on this Mac'"
+check "status counts it as removed on this Mac..." status1_has "^Links:     1 working, 1 removed on this Mac$"
+check "...and lists no line for it" status1_lacks "project/.env"
 check "rename a linked file in ~/Shrug" mv "$T/mnt1/synced/ssh/id_e2e" "$T/mnt1/synced/ssh/id_work"
 wait_for "the link follows" 10 sh -c "[ \"\$(readlink '$T/home1/.ssh/id_e2e')\" = '$T/mnt1/synced/ssh/id_work' ]"
 check "...and still reads" grep -q 'PRIVATE KEY e2e' "$T/home1/.ssh/id_e2e"
 wait_for "...on mac2 too" 20 sh -c "[ \"\$(readlink '$T/home2/.ssh/id_e2e')\" = '$T/mnt2/synced/ssh/id_work' ]"
+# mac2 has the profile as it was after the remove (the rename came later), so it would have
+# dropped the link by now if removing took it out of the profile.
+check "mac2 keeps the removed link" sh -c "[ \"\$(readlink '$T/home2/project/.env')\" = '$T/mnt2/synced/project/env' ]"
+check "...and mac1 still doesn't have it" test ! -e "$T/home1/project/.env"
 
-echo "7. Many files, large files"
+echo "8. Moves between the three folders, and file details"
+echo 'moved up' >"$T/mnt1/local/up.txt"
+check "a rename from local/ to synced/" rename "$T/mnt1/local/up.txt" "$T/mnt1/synced/up.txt"
+check "...is a move" sh -c "grep -q 'moved up' '$T/mnt1/synced/up.txt' && [ ! -e '$T/mnt1/local/up.txt' ]"
+wait_for "...that reaches mac2" 20 grep -q 'moved up' "$T/mnt2/synced/up.txt"
+echo 'kept here' >"$T/mnt1/synced/down.txt"
+wait_for "a file in synced/ reaches mac2" 20 grep -q 'kept here' "$T/mnt2/synced/down.txt"
+check "mv it to local/" mv "$T/mnt1/synced/down.txt" "$T/mnt1/local/down.txt"
+check "...still readable on mac1, and only there" sh -c "grep -q 'kept here' '$T/mnt1/local/down.txt' && [ ! -e '$T/mnt1/synced/down.txt' ]"
+wait_for "...and gone from mac2's synced/" 20 test ! -e "$T/mnt2/synced/down.txt"
+check "...without reaching its local/" test ! -e "$T/mnt2/local/down.txt"
+mkdir "$T/mnt1/synced/pair" && echo one >"$T/mnt1/synced/pair/a.txt" && echo two >"$T/mnt1/synced/pair/b.txt"
+check "mv a folder of two files from synced/ to remote/" mv "$T/mnt1/synced/pair" "$T/mnt1/remote/pair"
+pair_in() { [ "$(ls "$1" | tr '\n' ' ')" = 'a.txt b.txt ' ] && [ "$(cat "$1/a.txt" "$1/b.txt" | tr '\n' ' ')" = 'one two ' ]; }
+pair_moved() { pair_in "$T/mnt1/remote/pair" && [ ! -e "$T/mnt1/synced/pair" ]; }
+check "...it moved" pair_moved
+wait_for "...and both files are listed and read on mac2" 20 pair_in "$T/mnt2/remote/pair"
+printf 'echo hi\n' >"$T/mnt1/synced/tool.sh"
+wait_for "a file in synced/ reaches mac2, not executable" 20 sh -c "grep -q 'echo hi' '$T/mnt2/synced/tool.sh' && [ ! -x '$T/mnt2/synced/tool.sh' ]"
+check "chmod +x on mac1" chmod +x "$T/mnt1/synced/tool.sh"
+wait_for "...reaches mac2" 20 test -x "$T/mnt2/synced/tool.sh"
+check "...with the content unchanged" cmp "$T/mnt1/synced/tool.sh" "$T/mnt2/synced/tool.sh"
+check "touch -t with an old time on mac1" touch -t 202001021234 "$T/mnt1/synced/tool.sh"
+same_old_time() { local t; t=$(stat -f %m "$T/mnt1/synced/tool.sh") && [ "$t" -lt 1600000000 ] && [ "$(stat -f %m "$T/mnt2/synced/tool.sh")" = "$t" ]; }
+wait_for "...reaches mac2" 20 same_old_time
+check "a linked file moved into local/" sh -c "mkdir '$T/mnt1/local/ssh' && mv '$T/mnt1/synced/ssh/id_work' '$T/mnt1/local/ssh/id_work'"
+wait_for "...its link follows" 10 sh -c "[ \"\$(readlink '$T/home1/.ssh/id_e2e')\" = '$T/mnt1/local/ssh/id_work' ]"
+check "...and still reads" grep -q 'PRIVATE KEY e2e' "$T/home1/.ssh/id_e2e"
+wait_for "...on mac2 the link points into its own local/" 20 sh -c "[ \"\$(readlink '$T/home2/.ssh/id_e2e')\" = '$T/mnt2/local/ssh/id_work' ]"
+check "...where it reads as an empty file" sh -c "[ -f '$T/home2/.ssh/id_e2e' ] && [ ! -s '$T/home2/.ssh/id_e2e' ]"
+# The next passes used to take the missing file for a deletion and drop the link everywhere.
+sleep 5
+both_list_it() {
+  local l='~/.ssh/id_e2e -> local/ssh/id_work'
+  ctl1 links | grep -qF "$l" && ctl2 links | grep -qF "$l" &&
+    [ "$(readlink "$T/home1/.ssh/id_e2e")" = "$T/mnt1/local/ssh/id_work" ] &&
+    [ "$(readlink "$T/home2/.ssh/id_e2e")" = "$T/mnt2/local/ssh/id_work" ]
+}
+check "...and a few passes later both Macs still have it, and list it" both_list_it
+
+echo "9. Many files, large files"
 mkdir -p "$T/tree"
 for i in $(seq 1 500); do mkdir -p "$T/tree/dir$((i % 20))"; echo "file $i" >"$T/tree/dir$((i % 20))/file$i.txt"; done
 tar -C "$T" -cf "$T/tree.tar" tree
@@ -203,7 +300,7 @@ check "...intact" cmp "$T/huge.bin" "$T/mnt2/synced/huge.bin"
 check "lock and unlock" sh -c "env ${MAC1[*]} '$BIN/shrug' lock && printf '%s\n' '$PW' | env ${MAC1[*]} '$BIN/shrug' unlock --password"
 check "the extended attribute lasted until the lock" sh -c "grep -q 'this Mac only' '$T/mnt1/local/mine.txt' && ! xattr -p user.note '$T/mnt1/local/mine.txt'"
 
-echo "8. ShrugDisk"
+echo "10. ShrugDisk"
 check "500 files extract onto it in a second or two" within 2 tar -C "$DISK1" -xf "$T/tree.tar"
 check "...all of them" sh -c "[ \"\$(find '$DISK1/tree' -type f | wc -l | tr -d ' ')\" = 500 ]"
 check "a file on it" sh -c "echo 'DISK SECRET e2e' > '$DISK1/note.txt'"
@@ -226,7 +323,7 @@ check "lock and unlock" sh -c "env ${MAC1[*]} '$BIN/shrug' lock && printf '%s\n'
 check "the space went back to this Mac (${IMAGE_MB} MB before)" sh -c "[ \$(du -sm '$T/state1/disk.sparsebundle' | cut -f1) -lt $((IMAGE_MB - 200)) ]"
 check "...and every file is still there" sh -c "diff -r '$T/tree' '$DISK1/tree' && grep -q 'DISK SECRET e2e' '$DISK1/note.txt'"
 
-echo "9. A crash"
+echo "11. A crash"
 check "a new file, a new folder and a rename" sh -c "echo 'made just before' > '$T/mnt1/local/last.txt' && mkdir '$T/mnt1/synced/lastdir' && mv '$T/mnt1/local/mine.txt' '$T/mnt1/local/moved.txt'"
 kill -9 "$D1"
 wait "$D1" 2>/dev/null
@@ -242,20 +339,39 @@ check "...and what was on the disk" grep -q 'DISK SECRET e2e' "$DISK1/note.txt"
 wait_for "it syncs again" 60 status1_has "up to date"
 
 if [ "${LOCK_SCREEN:-0}" = 1 ]; then
-  echo "10. Screen lock (unlock your Mac when it's done)"
+  echo "12. Screen lock (unlock your Mac when it's done)"
   both_unlocked() { status1_has "Shrug:     unlocked" && status2_has "Shrug:     unlocked"; }
   check "both are unlocked" both_unlocked
   pmset displaysleepnow
   wait_for "mac1 locks with the screen" 5 status1_has "Shrug:     locked"
   wait_for "mac2 locks with the screen" 5 status2_has "Shrug:     locked"
 else
-  echo "10. Screen lock: skipped (LOCK_SCREEN=1 runs it, and locks your screen)"
+  echo "12. Screen lock: skipped (LOCK_SCREEN=1 runs it, and locks your screen)"
 fi
 
-echo "11. Quit"
-kill "$D1" "$D2"
+echo "13. Quit"
+STOPS1=$(stops "$T/state1")
+STOPS2=$(stops "$T/state2")
+# mac1 is asked by shrug quit, mac2 by a signal. A shrug quit that hangs is killed.
+env "${MAC1[@]}" "$BIN/shrug" quit >"$T/quit.out" 2>&1 &
+QUIT=$!
+check "shrug quit returns within 15 seconds" stopped_within "$QUIT" 15
+kill -9 "$QUIT" 2>/dev/null
+wait "$QUIT"
+QUIT_RC=$?
+check "...having worked, saying 'Shrug quit.'" sh -c "[ $QUIT_RC = 0 ] && [ \"\$(cat '$T/quit.out')\" = 'Shrug quit.' ]"
+check "...and mac1's app is gone" refused kill -0 "$D1"
+check "...status says Shrug is not running" refuses "Shrug is not running" ctl1 status
+check "...nothing of mac1's is mounted" sh -c "! mount | grep -q -e ' on $T/mnt1 (' -e ' on $DISK1 ('"
+check "...and its log says it stopped" sh -c "[ $(stops "$T/state1") -gt $STOPS1 ]"
+check "a second shrug quit says there's nothing to quit" says "Shrug isn't running." ctl1 quit
+kill "$D2"
+check "mac2's app stops within 15 seconds of a signal" stopped_within "$D2" 15
+# One that didn't stop is killed, so the script reports it instead of hanging.
+kill -9 "$D1" "$D2" 2>/dev/null
 wait "$D1" "$D2" 2>/dev/null
 D1=""; D2=""
+check "...saying so in its log" sh -c "[ $(stops "$T/state2") -gt $STOPS2 ]"
 both_unmounted() { ! mounted "$T/mnt1" && ! mounted "$T/mnt2"; }
 wait_for "both folders unmounted" 10 both_unmounted
 check "~/Shrug is empty and can't be written to" sh -c "[ -z \"\$(ls -A '$T/mnt1')\" ] && ! touch '$T/mnt1/x' 2>/dev/null"

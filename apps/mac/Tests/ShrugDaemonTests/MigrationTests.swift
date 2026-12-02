@@ -33,9 +33,9 @@ final class MigrationTests: ShrugTestCase {
         let m = Mac(work, "mac", clock: time, chip: FakeChip(available: false))
         _ = try m.engine.setup(StorageConfig(kind: "folder", path: workBucket.path), nil, password: fixturePassword,
                                deviceName: "fixture-mac", create: true)
-        _ = try m.engine.use("work", choices: [:])
+        _ = try m.engine.use("work")
         try m.putHome(".ssh/id_fixture", "FIXTURE PRIVATE KEY\n")
-        _ = try m.engine.add(path: m.home(".ssh/id_fixture").path, target: nil, cls: nil, choices: [:])
+        _ = try m.engine.add(path: m.home(".ssh/id_fixture").path, target: nil, cls: nil)
         try m.mkdirs("synced/docs")
         try m.write("synced/docs/note.txt", Data("a note\n".utf8))
         try m.write("synced/big.bin", bytes(140_000, seed: 1))
@@ -94,6 +94,7 @@ final class MigrationTests: ShrugTestCase {
         storage["path"] = bucket.path
         settings["storage"] = storage
         try SealedFile.state.write(LocalUpgrade.data(settings), m.paths, key: local)
+        try FileManager.default.removeItem(at: m.paths.stateCopy) // one copy, as the fixture had
 
         let link = m.home(".ssh/id_fixture")
         try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -125,6 +126,14 @@ final class MigrationTests: ShrugTestCase {
         XCTAssertEqual(try m.read("synced/big.bin"), bytes(140_000, seed: 1), file: file, line: line)
         XCTAssertEqual(try m.text("synced/pending.txt"), "not uploaded yet", file: file, line: line)
         XCTAssertEqual(try m.text("local/only-here.txt"), "this Mac only\n", file: file, line: line)
+    }
+
+    /// The fixtures hold one copy of each record: the second is made at the first unlock.
+    func assertBothCopies(_ m: Mac, file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try Data(contentsOf: m.paths.stateCopy), try Data(contentsOf: m.paths.stateFile),
+                       "the settings have their copy", file: file, line: line)
+        XCTAssertEqual(try Data(contentsOf: m.paths.keyringCopy), try Data(contentsOf: m.paths.keyringFile),
+                       "and so does the keys file", file: file, line: line)
     }
 
     func assertFixtureContents(_ m: Mac, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -163,6 +172,7 @@ final class MigrationTests: ShrugTestCase {
         guard case .chip = try JSONFile.load(KeyringFile.self, from: m.paths.keyringFile) else {
             return XCTFail("the keyring is sealed by the security chip on unlock")
         }
+        try assertBothCopies(m)
         XCTAssertEqual(try m.text("local/only-here.txt"), "this Mac only\n")
         m.sync()
         XCTAssertNil(m.engine.status().problem)
@@ -202,6 +212,7 @@ final class MigrationTests: ShrugTestCase {
         try m.engine.unlock(password: fixturePassword)
         XCTAssertEqual(try Migrations.localFormat(m.paths), Migrations.current, "this Mac's files upgrade on unlock")
         XCTAssertTrue(FileManager.default.fileExists(atPath: m.paths.journalFile.path), "the index has its journal")
+        try assertBothCopies(m)
         try assertLocalCopies(m)
         XCTAssertEqual(try m.names("synced/docs"), ["note.txt"], "the ._ files macOS added are gone")
         XCTAssertEqual(try m.names("local"), ["only-here.txt"])
@@ -233,6 +244,35 @@ final class MigrationTests: ShrugTestCase {
         b.sync()
         try assertFixtureContents(b)
         XCTAssertEqual(try b.names("synced/docs"), ["new.txt", "note.txt"])
+    }
+
+    /// An index that doesn't open is no reason to stop: the upgrade steps take it as missing,
+    /// and the store rebuilds the list of files (see StoreCheck).
+    func testFormat3WithADamagedIndexStillUnlocks() throws {
+        let m = try install(fixture("format3"))
+        var index = try Data(contentsOf: m.paths.indexFile)
+        for i in (index.count / 2)..<(index.count / 2 + 16) { index[i] ^= 0xA5 }
+        try index.write(to: m.paths.indexFile)
+
+        try m.engine.unlock(password: fixturePassword)
+        XCTAssertEqual(try Migrations.localFormat(m.paths), Migrations.current)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: m.paths.damagedIndexFile.path))
+        m.sync()
+        XCTAssertNil(m.engine.status().problem)
+        XCTAssertEqual(vaultFormat, Migrations.current)
+        XCTAssertEqual(try m.text("synced/ssh/id_fixture"), "FIXTURE PRIVATE KEY\n")
+        XCTAssertEqual(try m.text("synced/docs/note.txt"), "a note\n")
+        XCTAssertEqual(try m.read("synced/big.bin"), bytes(140_000, seed: 1))
+        XCTAssertEqual(try m.text("synced/rotated.txt"), "token-version-2")
+        XCTAssertEqual(try m.read("remote/archive.bin"), bytes(70_000, seed: 2))
+        func recovered(_ dir: String) throws -> [String] {
+            try m.store.tree(dir).filter { $0.1.kind == .file }.map { try m.text($0.0) }
+        }
+        XCTAssertTrue(try recovered("local/recovered").contains("this Mac only\n"))
+        // What never went up is kept, the ._ file format 3 still saved among it.
+        XCTAssertEqual(try recovered("synced/recovered").count, 2)
+        XCTAssertTrue(try recovered("synced/recovered").contains("not uploaded yet"))
+        XCTAssertEqual(m.engine.status().waiting, 0)
     }
 
     /// The upgrade stopped after the index was converted, before the format number went up:

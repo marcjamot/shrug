@@ -131,4 +131,117 @@ final class RobustnessTests: ShrugTestCase {
         XCTAssertNil(a.engine.status().problem)
         XCTAssertNil(b.engine.status().problem)
     }
+
+    // MARK: - One file that can't sync
+
+    /// Two files waiting to upload and a profile change, with the first file's copy on this Mac
+    /// spoiled by `spoil`. Checks that the rest still goes up, and returns the Macs.
+    func firstOfTwoUploads(spoil: (URL) throws -> Void) throws -> (Mac, Mac) {
+        let (a, b) = try twoMacsFollowing()
+        try a.write("synced/a-first", Data("first in line".utf8))
+        try a.write("synced/b-second", Data("second in line".utf8))
+        a.engine.updateState {
+            $0.links.append(Link(path: "~/.second", target: "synced/b-second"))
+            $0.profileDirty = true
+            $0.profileGen += 1
+            $0.profileEditedAt = a.engine.clock.nowMs
+        }
+        try spoil(a.store.backingURL("synced/a-first", XCTUnwrap(a.store.entry("synced/a-first"))))
+        let synced = a.engine.status().lastSync
+        a.sync()
+        b.sync()
+        XCTAssertEqual(try b.text("synced/b-second"), "second in line", "the second file still went up")
+        XCTAssertEqual(b.engine.stateCopy()?.links.map(\.path), ["~/.second"], "and the profile")
+        XCTAssertThrowsError(try b.lookup("synced/a-first"))
+        XCTAssertEqual(a.engine.status().waiting, 1)
+        XCTAssertEqual(a.engine.status().online, true)
+        XCTAssertEqual(a.engine.status().lastSync, synced, "a pass that left a file behind isn't a sync")
+        let problem = try XCTUnwrap(a.engine.status().problem)
+        XCTAssertTrue(problem.hasPrefix("1 file couldn't sync. synced/a-first: couldn't upload"), problem)
+        let log = try String(contentsOf: a.paths.logFile, encoding: .utf8)
+        XCTAssertTrue(log.contains("1 file couldn't sync: couldn't upload"), log)
+        XCTAssertFalse(log.contains("a-first"), "the log never names files")
+        return (a, b)
+    }
+
+    func testADamagedLocalCopyDoesntHoldUpTheRest() throws {
+        let (a, _) = try firstOfTwoUploads {
+            var sealed = try Data(contentsOf: $0)
+            sealed[sealed.count - 1] ^= 0xFF
+            try sealed.write(to: $0)
+        }
+        XCTAssertTrue(a.engine.status().problem?.contains("this Mac's copy can't be read") == true)
+        a.sync()
+        XCTAssertNotNil(a.engine.status().problem, "still there on the next pass")
+        try a.remove("synced/a-first")
+        a.sync()
+        XCTAssertNil(a.engine.status().problem, "gone once nothing fails")
+        XCTAssertEqual(a.engine.status().waiting, 0)
+    }
+
+    func testAMissingLocalCopyDoesntHoldUpTheRest() throws {
+        let (a, b) = try firstOfTwoUploads { XCTAssertEqual(unlink($0.path), 0) }
+        try a.remove("synced/a-first")
+        try a.write("synced/a-first", Data("written again".utf8))
+        a.sync()
+        b.sync()
+        XCTAssertNil(a.engine.status().problem)
+        XCTAssertEqual(try b.text("synced/a-first"), "written again")
+    }
+
+    /// A synced file both Macs have, edited on A, with A's copy then cut to `length` bytes, shorter
+    /// than its prefix (as a power cut just after the copy was placed could leave it), before the
+    /// edit uploads. The copy is damaged, not an empty file: reading it fails, and a pass leaves
+    /// it behind rather than replace the file with nothing on every Mac.
+    func assertACutCopyIsLeftBehind(cutTo length: Int) throws {
+        let (a, b) = try twoMacs()
+        try a.write("synced/token", Data("v1, on both Macs".utf8))
+        a.sync()
+        b.sync()
+        let uploaded = try Data(contentsOf: object(a, "synced/token"))
+        try a.write("synced/token", Data("v2, not uploaded yet".utf8))
+        try a.write("synced/zz-after", Data("goes up in the same pass".utf8))
+        let copy = a.store.backingURL("synced/token", try XCTUnwrap(a.store.entry("synced/token")))
+        XCTAssertEqual(truncate(copy.path, off_t(length)), 0)
+
+        XCTAssertThrowsError(try a.read("synced/token"), "an error, not an empty file")
+        a.sync()
+        b.sync()
+        XCTAssertEqual(try Data(contentsOf: object(a, "synced/token")), uploaded, "nothing went up for it")
+        XCTAssertEqual(try b.text("synced/token"), "v1, on both Macs")
+        XCTAssertEqual(try b.text("synced/zz-after"), "goes up in the same pass")
+        XCTAssertEqual(a.engine.status().waiting, 1)
+        let problem = try XCTUnwrap(a.engine.status().problem)
+        XCTAssertTrue(problem.hasPrefix("1 file couldn't sync. synced/token: couldn't upload (this Mac's copy can't be read"),
+                      problem)
+    }
+
+    func testACopyCutToNothingIsLeftBehind() throws {
+        try assertACutCopyIsLeftBehind(cutTo: 0)
+    }
+
+    func testACopyCutInsideItsPrefixIsLeftBehind() throws {
+        try assertACutCopyIsLeftBehind(cutTo: 100)
+    }
+
+    /// The storage going away in the middle of a pass ends it there: offline, not one failed
+    /// file after another.
+    func testTheStorageGoingAwayMidPassEndsIt() throws {
+        let (a, b) = try twoMacs()
+        a.sync()
+        try a.write("synced/one", Data("1".utf8))
+        try a.write("synced/two", Data("2".utf8))
+        let away = root.appendingPathComponent("bucket-away")
+        // The first look at the clock in a pass is when the uploads start, after the listing.
+        time.whenRead { [bucket] in try? FileManager.default.moveItem(at: bucket!, to: away) }
+        a.sync()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: away.path), "it went away during the pass")
+        XCTAssertEqual(a.engine.status().online, false)
+        XCTAssertNil(a.engine.status().problem)
+        XCTAssertEqual(a.engine.status().waiting, 2)
+        try FileManager.default.moveItem(at: away, to: bucket)
+        a.sync()
+        b.sync()
+        XCTAssertEqual(try b.text("synced/two"), "2")
+    }
 }

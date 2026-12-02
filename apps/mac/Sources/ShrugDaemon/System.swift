@@ -197,15 +197,60 @@ enum ProcessFinder {
     }
 }
 
-/// Opens Shrug at login. Only for the installed app, not for test builds.
-enum LoginItem {
-    static func enable() -> String? {
-        guard Bundle.main.bundleIdentifier == "app.shrug.Shrug", SMAppService.mainApp.status != .enabled else { return nil }
-        do {
-            try SMAppService.mainApp.register()
-            return "Shrug opens at login."
-        } catch {
-            return "Couldn't make Shrug open at login (\(error.localizedDescription)); use Open at Login in its menu."
+/// Opens Shrug at login, through macOS. Only the installed app can: macOS opens an app, and a
+/// test build isn't one. Setup, `shrug login` and the menu all go through here; tests stand in for macOS.
+struct LoginItem: Sendable {
+    /// Whether Shrug opens at login; nil outside the installed app.
+    let isOn: @Sendable () -> Bool?
+    /// Makes it open at login, or stop. Only asked of the installed app.
+    let set: @Sendable (_ on: Bool) throws -> Void
+
+    static let system = LoginItem(
+        isOn: {
+            guard Bundle.main.bundleIdentifier == "app.shrug.Shrug" else { return nil }
+            return SMAppService.mainApp.status == .enabled
+        },
+        set: { on in try on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() })
+
+    static let notInstalled = "Only the installed Shrug can open at login."
+
+    /// The state now, in a line.
+    var state: String {
+        switch isOn() {
+        case nil: LoginItem.notInstalled
+        case true?: "Shrug opens at login."
+        case false?: "Shrug doesn't open at login."
         }
     }
+
+    /// Makes Shrug open at login, or stop, and says what it did (or that it already was so).
+    func turn(_ on: Bool) throws -> String {
+        guard let now = isOn() else { throw ShrugError(LoginItem.notInstalled) }
+        guard now != on else { return on ? "Shrug already opens at login." : "Shrug already doesn't open at login." }
+        do {
+            try set(on)
+        } catch {
+            let what = on ? "make Shrug open at login" : "stop Shrug opening at login"
+            throw ShrugError("Couldn't \(what) (\(error.localizedDescription))")
+        }
+        return on ? "Shrug opens at login." : "Shrug no longer opens at login."
+    }
+
+    /// For setup: turns it on if it's off. What happened, or nil if nothing did.
+    func enable() -> String? {
+        guard isOn() == false else { return nil }
+        do {
+            return try turn(true)
+        } catch {
+            return "\(error); use Open at Login in its menu."
+        }
+    }
+}
+
+extension Engine {
+    /// Whether Shrug opens at login; nil outside the installed app, which alone can.
+    public var opensAtLogin: Bool? { loginItem.isOn() }
+
+    /// Makes Shrug open at login, or stop, and says what it did.
+    public func openAtLogin(_ on: Bool) throws -> String { try loginItem.turn(on) }
 }

@@ -107,6 +107,34 @@ final class EncryptedFileTests: TempDirTestCase {
         XCTAssertTrue(f.matches(fileID: nil, size: 0))
     }
 
+    func testACopyCutShorterThanItsPrefixDoesNotOpen() throws {
+        let base = ObjectFormat.contentOffset
+        let url = dir.appendingPathComponent("cut")
+        try write(bytes(1000), to: url, base: base)
+        for length in [0, 100, base - 1] {
+            XCTAssertEqual(truncate(url.path, off_t(length)), 0)
+            for writable in [false, true] {
+                XCTAssertThrowsError(try EncryptedFile(url: url, master: key, writable: writable, base: base),
+                                     "cut to \(length) bytes") { error in
+                    XCTAssertTrue("\(error)".contains("damaged"), "\(error)")
+                }
+            }
+        }
+    }
+
+    func testACopyOfExactlyItsPrefixIsAnEmptyFile() throws {
+        for base in [Int64(0), ObjectFormat.contentOffset] {
+            let url = dir.appendingPathComponent("empty-\(base)")
+            FileManager.default.createFile(atPath: url.path, contents: Data(count: Int(base)))
+            let f = try EncryptedFile(url: url, master: key, writable: true, base: base)
+            XCTAssertEqual(f.size, 0)
+            XCTAssertNil(f.contentFileID)
+            XCTAssertEqual(try f.read(offset: 0, count: 100), Data())
+            try f.write(offset: 0, data: Data("first".utf8))
+            XCTAssertEqual(try read(url, base: base), Data("first".utf8), "and takes its first write")
+        }
+    }
+
     func testChunksOpenOnTheirOwn() throws {
         let url = dir.appendingPathComponent("stream")
         let data = bytes(200_000)
@@ -129,6 +157,30 @@ final class EncryptedFileTests: TempDirTestCase {
         XCTAssertEqual(try copy.read(offset: 0, count: 200_000), bytes(150_000))
         XCTAssertEqual(try Data(contentsOf: copy.url).prefix(12), prefix)
         XCTAssertTrue(copy.matches(fileID: copy.contentFileID?.hex, size: 150_000))
+    }
+
+    /// As a move between local/ and the other two folders does: from this Mac's key to the
+    /// vault's, or back, with or without a prefix before the content.
+    func testReencryptingUnderAnotherKeyKeepsTheContentAndOpensOnlyWithThatKey() throws {
+        let other = SymmetricKey(size: .bits256)
+        let prefix = ObjectFormat.blankPrefix()
+        for n in [0, 300, 3 * EncFormat.chunkSize + 17] {
+            for (from, to) in [(Int64(0), prefix), (ObjectFormat.contentOffset, Data())] {
+                let url = dir.appendingPathComponent("orig-\(n)-\(from)")
+                try write(bytes(n), to: url, base: from)
+                let original = try EncryptedFile(url: url, master: key, writable: false, base: from)
+                let copyURL = dir.appendingPathComponent("copy-\(n)-\(from)")
+                let copy = try original.reencrypt(to: copyURL, prefix: to, master: other)
+                let what = "\(n) bytes, prefix \(to.count)"
+                XCTAssertEqual(try read(copyURL, base: Int64(to.count), key: other), bytes(n), what)
+                XCTAssertEqual(try Data(contentsOf: copyURL).prefix(to.count), to, what)
+                XCTAssertEqual(try size(copyURL), Int64(to.count) + EncFormat.encryptedSize(plainSize: Int64(n)), what)
+                XCTAssertTrue(copy.matches(fileID: copy.contentFileID?.hex, size: Int64(n)), what)
+                if n > 0 {
+                    XCTAssertThrowsError(try read(copyURL, base: Int64(to.count)), "not with the old key: \(what)")
+                }
+            }
+        }
     }
 
     func testMatchesSpotsCutsAndOtherIDs() throws {
@@ -191,17 +243,70 @@ final class ChipSealTests: XCTestCase {
 }
 
 final class TouchIDStoreTests: TempDirTestCase {
+    var url: URL { dir.appendingPathComponent("touchid.json") }
+
+    /// A hand-written copy, as the store saves one. Its keys are not real.
+    func writeCopy(policy: Int? = 2, boot: String? = nil, key: String = "AA==") throws {
+        var fields = [#""seKey":"\#(key)""#, #""ephemeral":"\#(key)""#, #""sealed":"\#(key)""#,
+                      #""created":"2026-01-01T00:00:00.000Z""#]
+        if let policy { fields.append(#""policy":\#(policy)"#) }
+        if let boot { fields.append(#""boot":"\#(boot)""#) }
+        try Data("{\(fields.joined(separator: ","))}".utf8).write(to: url)
+    }
+
     func testOnlyCopiesMadeForFingerprintsOnlyCount() throws {
-        let url = dir.appendingPathComponent("touchid.json")
-        let store = TouchIDStore(url: url)
+        let store = TouchIDStore(url: url, boot: BootSession { "this start" })
         XCTAssertFalse(store.hasCurrentCopy)
         // As made before the rule was recorded: the Mac password opened it too.
-        let old = #"{"seKey":"AA==","ephemeral":"AA==","sealed":"AA==","created":"2026-01-01T00:00:00.000Z"}"#
-        try Data(old.utf8).write(to: url)
+        try writeCopy(policy: nil, boot: "this start")
         XCTAssertFalse(store.hasCurrentCopy, "an old copy is never used")
-        let current = #"{"seKey":"AA==","ephemeral":"AA==","sealed":"AA==","created":"2026-01-01T00:00:00.000Z","policy":2}"#
-        try Data(current.utf8).write(to: url)
+        try writeCopy(boot: "this start")
         XCTAssertTrue(store.hasCurrentCopy)
+    }
+
+    func testACopyCountsOnlyUntilTheMacRestarts() throws {
+        try writeCopy(boot: "the start before")
+        XCTAssertFalse(TouchIDStore(url: url, boot: BootSession { "this start" }).hasCurrentCopy,
+                       "made before the Mac restarted")
+        XCTAssertTrue(TouchIDStore(url: url, boot: BootSession { "the start before" }).hasCurrentCopy)
+        XCTAssertFalse(TouchIDStore(url: url, boot: BootSession { nil }).hasCurrentCopy,
+                       "when macOS doesn't say which start this is, the password it is")
+    }
+
+    func testACopyFromBeforeStartsWereRecordedNeedsThePasswordOnce() throws {
+        try writeCopy(boot: nil) // made by the previous version of Shrug
+        XCTAssertFalse(TouchIDStore(url: url, boot: BootSession { "this start" }).hasCurrentCopy)
+    }
+
+    func testTheMacSaysWhichStartThisIs() throws {
+        let start = try XCTUnwrap(BootSession.system.current())
+        XCTAssertNotNil(UUID(uuidString: start), start)
+        XCTAssertEqual(BootSession.system.current(), start, "the same until the Mac restarts")
+    }
+
+    func testACopyFromAnEarlierStartAsksForThePasswordWithoutAPrompt() throws {
+        try XCTSkipUnless(TouchIDStore.available, "no Secure Enclave here")
+        // Keys that aren't base64: the store reads them before it would show a prompt, so if it
+        // ever got that far it would answer `invalidated` instead. No prompt can appear.
+        try writeCopy(boot: "the start before", key: "not base64!")
+        let store = TouchIDStore(url: url, boot: BootSession { "this start" })
+        XCTAssertFalse(store.isEnrolled, "the engine asks for the password without trying Touch ID")
+        XCTAssertThrowsError(try store.unlock(reason: "test", timeout: 0.1)) { error in
+            guard case TouchIDError.usePassword(let why) = error else { return XCTFail("\(error)") }
+            XCTAssertTrue(why.contains("restarted"), why)
+        }
+    }
+
+    func testANewCopyRecordsTheStartItWasMadeIn() throws {
+        try XCTSkipUnless(TouchIDStore.available, "no Secure Enclave here")
+        // Making a copy needs no fingerprint; only opening it does.
+        do {
+            try TouchIDStore(url: url, boot: BootSession { "this start" }).enroll(secret: Data(count: 64))
+        } catch {
+            throw XCTSkip("Touch ID can't make a copy here: \(error)")
+        }
+        XCTAssertTrue(TouchIDStore(url: url, boot: BootSession { "this start" }).isEnrolled)
+        XCTAssertFalse(TouchIDStore(url: url, boot: BootSession { "the next start" }).isEnrolled)
     }
 
     func testTouchIDAnswersMapToWhatShrugDoesNext() {
@@ -288,6 +393,17 @@ final class ObjectFormatTests: TempDirTestCase {
         }
         XCTAssertThrowsError(try ObjectFormat.verifiedHeader(of: good, keys: keys, objectKey: keys.objectKey("synced/b")),
                              "moved to another name")
+    }
+
+    func testAnEmptyFilesObjectCutInsideItsHeaderSlotIsRefused() throws {
+        let path = "synced/empty"
+        let whole = try object(path, Data())
+        XCTAssertEqual(try ObjectFormat.verifiedHeader(of: whole, keys: keys, objectKey: keys.objectKey(path)).size, 0)
+        let cut = dir.appendingPathComponent("cut")
+        try Data(contentsOf: whole).prefix(1000).write(to: cut)
+        XCTAssertNoThrow(try ObjectFormat.readHeader(of: cut, keys: keys, objectKey: keys.objectKey(path)),
+                         "the sealed header itself is all there")
+        XCTAssertThrowsError(try ObjectFormat.verifiedHeader(of: cut, keys: keys, objectKey: keys.objectKey(path)))
     }
 
     func testMetadataIsBoundToItsName() throws {
@@ -380,6 +496,47 @@ final class FileTests: TempDirTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["state.enc"])
     }
 
+    func testTwoCopiesHealFromTheFirstThatOpens() throws {
+        let copies = TwoCopies(dir.appendingPathComponent("a"), dir.appendingPathComponent("b"))
+        let number = { (d: Data) throws -> Int in
+            guard let n = Int(String(decoding: d, as: UTF8.self)) else { throw ShrugError("not a number") }
+            return n
+        }
+        let failed = { (errors: [Error]) -> Error in ShrugError("none: \(errors.count)") }
+        XCTAssertFalse(copies.exist)
+        XCTAssertNil(try copies.read(number, failed: failed), "nothing written yet")
+
+        try copies.write(Data("1".utf8))
+        let both = try XCTUnwrap(copies.read(number, failed: failed))
+        XCTAssertEqual(both.value, 1)
+        XCTAssertFalse(both.fromSecond)
+        XCTAssertTrue(both.settled)
+
+        try Data("x".utf8).write(to: copies.first)
+        let second = try XCTUnwrap(copies.read(number, failed: failed))
+        XCTAssertEqual(second.value, 1)
+        XCTAssertTrue(second.fromSecond)
+        XCTAssertEqual(try Data(contentsOf: copies.first), Data("1".utf8), "healed")
+
+        // Both read, with different content: only a copy known to be right replaces the other.
+        try Data("2".utf8).write(to: copies.first)
+        let unsure = try XCTUnwrap(copies.read(proves: false, number, failed: failed))
+        XCTAssertEqual(unsure.value, 2)
+        XCTAssertFalse(unsure.settled)
+        XCTAssertEqual(try Data(contentsOf: copies.second), Data("1".utf8), "left as it was")
+        let sure = try XCTUnwrap(copies.read(number, failed: failed))
+        XCTAssertTrue(sure.settled)
+        XCTAssertEqual(try Data(contentsOf: copies.second), Data("2".utf8))
+
+        try Data("x".utf8).write(to: copies.first)
+        try FileManager.default.removeItem(at: copies.second)
+        XCTAssertThrowsError(try copies.read(number, failed: failed)) { XCTAssertEqual("\($0)", "none: 1") }
+        try FileManager.default.createDirectory(at: copies.second, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try copies.read(number, failed: failed)) {
+            XCTAssertEqual("\($0)", "none: 2", "one that can't be read counts too")
+        }
+    }
+
     func testSocketLinesHaveALimit() throws {
         var fds: [Int32] = [0, 0]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
@@ -388,6 +545,22 @@ final class FileTests: TempDirTestCase {
         XCTAssertEqual(UnixSocket.readLine(fds[1], limit: 100), Data("short line".utf8))
         Descriptor.writeAll(fds[0], Data(repeating: 0x41, count: 300) + Data("\n".utf8))
         XCTAssertNil(UnixSocket.readLine(fds[1], limit: 100))
+    }
+
+    /// A line longer than the first read buffer (a status listing many links) still comes whole.
+    func testLongSocketLinesArriveWhole() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { fds.forEach { close($0) } }
+        let long = bytes(20_000).map { $0 % 26 + 0x61 }
+        let writer = fds[0]
+        let sent = expectation(description: "sent")
+        DispatchQueue.global().async {
+            Descriptor.writeAll(writer, Data(long) + Data("\n".utf8))
+            sent.fulfill()
+        }
+        XCTAssertEqual(UnixSocket.readLine(fds[1], limit: 1 << 20), Data(long))
+        wait(for: [sent], timeout: 5)
     }
 }
 

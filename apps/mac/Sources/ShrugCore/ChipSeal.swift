@@ -41,30 +41,20 @@ public struct SecureEnclaveSeal: ChipSeal {
         guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .privateKeyUsage, &error)
         else { throw ShrugError("Cannot create the security chip's access control") }
-        let chipKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
-        let ephemeral = P256.KeyAgreement.PrivateKey()
-        let kek = try SecureEnclaveSeal.kek(ephemeral.sharedSecretFromKeyAgreement(with: chipKey.publicKey))
+        let box = try EnclaveBox.seal(data, access: access, label: SecureEnclaveSeal.info)
         return ChipSealed(
-            key: chipKey.dataRepresentation.base64EncodedString(),
-            ephemeral: ephemeral.publicKey.rawRepresentation.base64EncodedString(),
-            sealed: try ShrugCrypto.seal(data, key: kek, aad: SecureEnclaveSeal.info).base64EncodedString())
+            key: box.key.base64EncodedString(),
+            ephemeral: box.ephemeral.base64EncodedString(),
+            sealed: box.sealed.base64EncodedString())
     }
 
     public func open(_ s: ChipSealed) throws -> Data {
-        guard let keyData = Data(base64Encoded: s.key), let ephData = Data(base64Encoded: s.ephemeral),
-              let sealed = Data(base64Encoded: s.sealed)
+        guard let box = EnclaveBox(key: s.key, ephemeral: s.ephemeral, sealed: s.sealed)
         else { throw ShrugError("The security chip's seal is damaged") }
         do {
-            let chipKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: keyData)
-            let shared = try chipKey.sharedSecretFromKeyAgreement(
-                with: P256.KeyAgreement.PublicKey(rawRepresentation: ephData))
-            return try ShrugCrypto.open(sealed, key: SecureEnclaveSeal.kek(shared), aad: SecureEnclaveSeal.info)
+            return try box.open(label: SecureEnclaveSeal.info)
         } catch {
             throw ShrugError("This Mac's security chip can't open it")
         }
-    }
-
-    static func kek(_ shared: SharedSecret) -> SymmetricKey {
-        shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(), sharedInfo: info, outputByteCount: 32)
     }
 }

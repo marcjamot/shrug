@@ -15,10 +15,10 @@ public struct IPCRequest: Codable, Sendable {
 public struct IPCResponse: Codable, Sendable {
     public var ok: Bool
     public var message: String
-    /// Machine-readable outcome: "password-needed", "collisions", "has-vault", "empty".
+    /// Machine-readable outcome: "password-needed", "confirm-links", "has-vault", "empty".
     public var code: String?
     public var status: StatusInfo?
-    /// Profile names, or the paths that collide.
+    /// Profile names, or the paths of the links waiting for you to agree to them.
     public var list: [String]?
 
     public init(ok: Bool, message: String, code: String? = nil, status: StatusInfo? = nil, list: [String]? = nil) {
@@ -31,15 +31,30 @@ public struct IPCResponse: Codable, Sendable {
 }
 
 public struct LinkInfo: Codable, Sendable {
+    /// What a link's state asks of you.
+    public enum Kind: String, Codable, Sendable {
+        /// In place, showing its file.
+        case ok
+        /// Shrug is on it and nothing is needed: its file is on its way, or the next check places it,
+        /// moving this Mac's own file or link aside (or taking in a file a program saved over it).
+        case handling
+        /// You're needed: to agree to it, to clear a folder in its way, or because it can't be placed.
+        case needsYou
+        /// You took it off this Mac.
+        case yourChoice
+    }
+
     public var path: String
     public var target: String
-    /// "ok", or what's wrong.
+    /// "ok", or what's wrong, in words.
     public var state: String
+    public var kind: Kind
 
-    public init(path: String, target: String, state: String) {
+    public init(path: String, target: String, state: String, kind: Kind) {
         self.path = path
         self.target = target
         self.state = state
+        self.kind = kind
     }
 }
 
@@ -86,6 +101,8 @@ public struct StatusInfo: Codable, Sendable {
     /// The trusted network keeping Shrug unlocked while the screen is locked.
     public var held: String?
     public var disk: DiskInfo?
+    /// Whether Shrug opens at login; nil outside the installed app, which alone can.
+    public var opensAtLogin: Bool?
 
     public init(setUp: Bool, unlocked: Bool, touchID: Bool, mounted: Bool, mount: String, device: String? = nil,
                 macs: [String] = [], profile: String? = nil, storage: String? = nil, online: Bool? = nil,
@@ -107,6 +124,18 @@ public struct StatusInfo: Codable, Sendable {
         self.links = links
         self.notices = notices
         self.lastEvent = lastEvent
+    }
+
+    /// What needs you, one line each, most pressing first: the folder not mounted, a problem with
+    /// ~/ShrugDisk, a sync problem, then each link that needs you. While locked only the first two
+    /// can be known.
+    public var needsYou: [String] {
+        var lines: [String] = []
+        if setUp && !mounted { lines.append("The Shrug folder isn't mounted") }
+        if let p = disk?.problem { lines.append("ShrugDisk: \(p)") }
+        if let p = problem { lines.append(p) }
+        for l in links where l.kind == .needsYou { lines.append("\(l.path): \(l.state)") }
+        return lines
     }
 }
 
@@ -161,6 +190,13 @@ public enum UnixSocket {
         return fd
     }
 
+    /// The process at the other end of a connection.
+    public static func peer(_ fd: Int32) -> pid_t? {
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : nil
+    }
+
     public static func listen(_ path: String) throws -> Int32 {
         if let probe = try? connect(path) {
             close(probe)
@@ -185,19 +221,35 @@ public enum UnixSocket {
 
     /// One line (without its newline), at most `limit` bytes. Nil if the peer closed first or
     /// sent more than that. Anything after the newline is ignored: one request per connection.
+    ///
+    /// A request can hold the Shrug password, so the line is read into one buffer grown by hand
+    /// (a Data or array growing by itself leaves its old copies behind), and every buffer is
+    /// overwritten before it's let go. The caller overwrites the line it gets (see Wipe).
     public static func readLine(_ fd: Int32, limit: Int) -> Data? {
-        var line = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while line.count <= limit {
-            let n = read(fd, &buffer, buffer.count)
-            if n <= 0 { return nil }
-            if let end = buffer[0..<n].firstIndex(of: 0x0A) {
-                line.append(contentsOf: buffer[0..<end])
-                return line.count <= limit ? line : nil
-            }
-            line.append(contentsOf: buffer[0..<n])
+        var buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: min(limit + 1, 4096), alignment: 1)
+        var filled = 0
+        defer {
+            Wipe.bytes(UnsafeMutableRawBufferPointer(rebasing: buffer[0..<filled]))
+            buffer.deallocate()
         }
-        return nil
+        while true {
+            if filled == buffer.count {
+                // Full without a newline: more than `limit`, or time to grow.
+                if filled > limit { return nil }
+                let bigger = UnsafeMutableRawBufferPointer.allocate(byteCount: min(buffer.count * 2, limit + 1), alignment: 1)
+                bigger.copyMemory(from: UnsafeRawBufferPointer(buffer))
+                Wipe.bytes(buffer)
+                buffer.deallocate()
+                buffer = bigger
+            }
+            let n = read(fd, buffer.baseAddress! + filled, buffer.count - filled)
+            if n <= 0 { return nil }
+            let start = filled
+            filled += n
+            if let end = buffer[start..<filled].firstIndex(of: 0x0A) {
+                return Data(bytes: buffer.baseAddress!, count: end)
+            }
+        }
     }
 
     /// One JSON value on one line.
@@ -216,8 +268,26 @@ public enum IPCClient {
     public static func send(_ request: IPCRequest, socket path: String) throws -> IPCResponse {
         let fd = try UnixSocket.connect(path)
         defer { close(fd) }
+        return try send(request, over: fd)
+    }
+
+    /// The same over a connection already made.
+    public static func send(_ request: IPCRequest, over fd: Int32) throws -> IPCResponse {
         try UnixSocket.send(request, to: fd)
         guard let line = UnixSocket.readLine(fd, limit: answerLimit) else { throw ShrugError("No answer from Shrug") }
         return try JSONFile.decode(IPCResponse.self, from: line)
+    }
+
+    /// Waits at most `seconds` for process `pid` to end; true if it did. A process that has ended
+    /// but that its parent hasn't collected yet counts as ended, as does a number now another user's.
+    public static func waitUntilGone(_ pid: pid_t, seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        while true {
+            var info = proc_bsdinfo()
+            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) <= 0 { return true }
+            guard Date() < deadline else { return false }
+            usleep(100_000)
+        }
     }
 }

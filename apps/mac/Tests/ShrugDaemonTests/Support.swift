@@ -9,6 +9,7 @@ import ShrugNFS
 final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var t: Date
+    private var next: (() -> Void)?
 
     init(_ start: Date = Date().ms) { t = start }
 
@@ -18,12 +19,23 @@ final class TestClock: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Runs `body` once, the next time any Mac reads the clock.
+    func whenRead(_ body: @escaping () -> Void) {
+        lock.lock()
+        next = body
+        lock.unlock()
+    }
+
     var clock: Clock {
         Clock { [self] in
             lock.lock()
-            defer { lock.unlock() }
+            let body = next
+            next = nil
             t += 0.001
-            return t
+            let now = t
+            lock.unlock()
+            body?()
+            return now
         }
     }
 }
@@ -34,7 +46,8 @@ final class FakeDisk: DiskImage, @unchecked Sendable {
     private struct State {
         var made = false
         var attached = false
-        var key: String?
+        /// A hash of the key the disk was made with: the key itself would stay in memory.
+        var key: SHA256Digest?
         var asked: [String] = []
         var files: [String] = []
         var usedBytes: Int64 = 0
@@ -93,7 +106,7 @@ final class FakeDisk: DiskImage, @unchecked Sendable {
         locked {
             $0.asked.append("create")
             $0.made = true
-            $0.key = key
+            $0.key = FakeDisk.hash(key)
         }
     }
 
@@ -102,7 +115,7 @@ final class FakeDisk: DiskImage, @unchecked Sendable {
         try locked {
             $0.asked.append("attach")
             if let failure = $0.attachFails { throw failure }
-            guard key == $0.key else { throw ShrugError("Authentication error") }
+            guard FakeDisk.hash(key) == $0.key else { throw ShrugError("Authentication error") }
             $0.attached = true
         }
     }
@@ -113,6 +126,12 @@ final class FakeDisk: DiskImage, @unchecked Sendable {
             if let failure = $0.ejectFails { throw failure }
             $0.attached = false
         }
+    }
+
+    static func hash(_ key: String) -> SHA256Digest {
+        var h = SHA256()
+        _ = key.utf8.withContiguousStorageIfAvailable { h.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        return h.finalize()
     }
 
     func reclaim(key: String) throws {
@@ -255,10 +274,10 @@ class ShrugTestCase: XCTestCase {
 
     /// Follows `profile` on `mac`, agreeing to every link it asks about (as answering "y" does).
     @discardableResult
-    func follow(_ m: Mac, _ profile: String = "work", choices: [String: Choice] = [:]) throws -> Outcome {
-        let first = try m.engine.use(profile, choices: choices)
+    func follow(_ m: Mac, _ profile: String = "work") throws -> Outcome {
+        let first = try m.engine.use(profile)
         guard case .confirm(let links) = first else { return first }
-        return try m.engine.use(profile, choices: choices, approve: Set(links.map(\.path)))
+        return try m.engine.use(profile, approve: Set(links.map(\.path)))
     }
 
     /// The first Mac creates the vault; the second joins it with the password.
@@ -273,9 +292,9 @@ class ShrugTestCase: XCTestCase {
     /// Both Macs follow `profile`, both up to date.
     func twoMacsFollowing(_ profile: String = "work") throws -> (Mac, Mac) {
         let (a, b) = try twoMacs()
-        _ = try a.engine.use(profile, choices: [:])
+        _ = try a.engine.use(profile)
         a.sync()
-        _ = try b.engine.use(profile, choices: [:])
+        _ = try b.engine.use(profile)
         b.sync()
         return (a, b)
     }
@@ -296,6 +315,33 @@ class ShrugTestCase: XCTestCase {
     func tamper(_ url: URL, _ data: Data) throws {
         try FileManager.default.removeItem(at: url)
         try data.write(to: url)
+    }
+}
+
+/// Copies a folder as a crash at this moment would leave it on the disk: a file with two names
+/// keeps both, as one file.
+func snapshot(_ dir: URL, to copy: URL) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: copy, withIntermediateDirectories: true)
+    var seen: [ino_t: URL] = [:]
+    for rel in try fm.subpathsOfDirectory(atPath: dir.path).sorted() {
+        let from = dir.appendingPathComponent(rel)
+        let into = copy.appendingPathComponent(rel)
+        var st = stat()
+        guard lstat(from.path, &st) == 0 else { continue }
+        switch st.st_mode & S_IFMT {
+        case S_IFDIR:
+            try fm.createDirectory(at: into, withIntermediateDirectories: true)
+        case S_IFREG:
+            if let first = seen[st.st_ino] {
+                guard link(first.path, into.path) == 0 else { throw ShrugError("Cannot link \(rel)") }
+            } else {
+                try fm.copyItem(at: from, to: into)
+                seen[st.st_ino] = into
+            }
+        default:
+            continue
+        }
     }
 }
 

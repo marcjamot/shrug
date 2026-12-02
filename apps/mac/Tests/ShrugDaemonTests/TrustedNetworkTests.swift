@@ -64,6 +64,15 @@ final class TrustedNetworkTests: ShrugTestCase {
         XCTAssertNil(a.engine.status().held, "back at the screen: nothing is being held open")
     }
 
+    func testFilesStayReadableBehindTheLockedScreenWithoutAsking() throws {
+        let touch = FakeTouchID()
+        let (a, screen, _) = try macAtHome(touchID: touch)
+        lockScreen(a, screen)
+        XCTAssertTrue(a.engine.isUnlocked)
+        XCTAssertEqual(try a.text("synced/key"), "secret")
+        XCTAssertEqual(touch.prompts, [], "unlocked: nothing to ask, screen or not")
+    }
+
     func testTheNotificationAloneStaysUnlockedToo() throws {
         let (a, _, _) = try macAtHome()
         a.engine.screenLocked()

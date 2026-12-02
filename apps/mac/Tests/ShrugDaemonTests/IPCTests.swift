@@ -25,7 +25,7 @@ final class IPCTests: ShrugTestCase {
     func testStatusWhileLockedNamesNothing() throws {
         let (a, _) = try twoMacsFollowing()
         try a.putHome(".kube/config", "x")
-        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil, choices: [:])
+        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil)
         a.engine.lockNow("test")
         try withServer(a.engine) { socket in
             let r = try IPCClient.send(IPCRequest("status"), socket: socket)
@@ -43,7 +43,7 @@ final class IPCTests: ShrugTestCase {
                            "No links yet: 'shrug add <path>' makes one.")
             for name in [".kube/config", ".npmrc"] {
                 try a.putHome(name, "x")
-                _ = try a.engine.add(path: a.home(name).path, target: nil, cls: nil, choices: [:])
+                _ = try a.engine.add(path: a.home(name).path, target: nil, cls: nil)
             }
             // A folder takes one link's place.
             unlink(a.home(".npmrc").path)
@@ -76,7 +76,7 @@ final class IPCTests: ShrugTestCase {
     func testLinksFromAnotherMacAreAgreedToOverTheSocket() throws {
         let (a, b) = try twoMacsFollowing()
         try a.putHome(".kube/config", "context")
-        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil, choices: [:])
+        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil)
         a.sync()
         b.sync()
         try withServer(b.engine) { socket in
@@ -111,5 +111,58 @@ final class IPCTests: ShrugTestCase {
             XCTAssertNil(try raw(socket, Data(repeating: 0x41, count: IPCServer.requestLimit + 10)), "too long: dropped")
             XCTAssertTrue(try IPCClient.send(IPCRequest("status"), socket: socket).ok, "and still answering")
         }
+    }
+
+    func testQuitIsAnsweredBeforeTheAppIsAskedToStopAndOnlyOnce() throws {
+        let engine = mac("a").engine
+        let answered = DispatchSemaphore(value: 0)
+        let called = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var calls: [Bool] = []
+        engine.onQuit = {
+            // Waits for the command line to have its answer, which it can't get in time if it
+            // comes only after this.
+            let afterAnswer = answered.wait(timeout: .now() + 5) == .success
+            lock.withLock { calls.append(afterAnswer) }
+            called.signal()
+        }
+        XCTAssertEqual(engine.handle(IPCRequest("quit")).message, "Quitting")
+        XCTAssertTrue(lock.withLock { calls.isEmpty }, "not by the answer itself: only once it is sent")
+        try withServer(engine) { socket in
+            let r = try IPCClient.send(IPCRequest("quit"), socket: socket)
+            answered.signal()
+            XCTAssertTrue(r.ok, r.message)
+            XCTAssertEqual(called.wait(timeout: .now() + 10), .success)
+            XCTAssertTrue(try IPCClient.send(IPCRequest("status"), socket: socket).ok)
+        }
+        XCTAssertEqual(lock.withLock { calls }, [true])
+    }
+
+    func testTheCommandLineCanTellWhichProcessAnswers() throws {
+        try withServer(mac("a").engine) { socket in
+            let fd = try UnixSocket.connect(socket)
+            defer { close(fd) }
+            XCTAssertEqual(UnixSocket.peer(fd), getpid())
+        }
+    }
+
+    func testWaitingForAProcessToEndIsBounded() throws {
+        let quick = try Process.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["0.3"])
+        XCTAssertTrue(IPCClient.waitUntilGone(quick.processIdentifier, seconds: 10))
+        let slow = try Process.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"])
+        defer { slow.terminate() }
+        let start = Date()
+        XCTAssertFalse(IPCClient.waitUntilGone(slow.processIdentifier, seconds: 0.3))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    func testAProcessThatEndedButWasNotCollectedCountsAsGone() {
+        var pid: pid_t = 0
+        let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+        defer { argv.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn(&pid, "/usr/bin/true", nil, nil, argv, nil), 0)
+        defer { waitpid(pid, nil, 0) }
+        XCTAssertTrue(IPCClient.waitUntilGone(pid, seconds: 10))
+        XCTAssertEqual(kill(pid, 0), 0, "it is still there, waiting to be collected")
     }
 }

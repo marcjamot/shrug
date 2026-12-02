@@ -245,18 +245,21 @@ final class WorkDisk {
     }
 }
 
-/// The real disk: an encrypted APFS sparse bundle in ~/.shrug, driven with hdiutil. A sparse
-/// bundle keeps the disk as many 8 MB files, so a backup copies only the ones that changed
-/// (Time Machine is the only backup this disk gets).
+/// The real disk: an encrypted APFS sparse bundle in ~/.shrug, driven with hdiutil. The disk
+/// is not backed up: like local/, it lives on this Mac only, so the image is kept out of Time
+/// Machine.
 final class SparseDisk: DiskImage {
     let image: URL
     let mount: URL
-    /// The helper that ejects the disk if Shrug dies, and the pipe it waits on.
-    private var watchdog: (helper: Process, pipe: Pipe)?
+    /// The helper that ejects the disk if Shrug dies.
+    private var watchdog: DiskWatch?
+    /// For what goes wrong without stopping the disk. Never given file names.
+    private let log: (String) -> Void
 
-    init(paths: ShrugPaths) {
+    init(paths: ShrugPaths, log: @escaping (String) -> Void = { _ in }) {
         image = paths.diskImage
         mount = paths.disk
+        self.log = log
     }
 
     var exists: Bool { FileManager.default.fileExists(atPath: image.path) }
@@ -277,9 +280,12 @@ final class SparseDisk: DiskImage {
                      "-encryption", "AES-256", "-stdinpass", "-uid", "\(getuid())", "-gid", "\(getgid())", new.path],
                     key: key)
         try FileManager.default.moveItem(at: new, to: image)
+        keepOutOfBackups()
     }
 
     func attach(key: String) throws {
+        // Also for an image made before it was kept out, or one that lost the mark.
+        keepOutOfBackups()
         if isAttached { return }
         // Never hide someone's files: only attach over an empty folder.
         if let there = try? FileManager.default.contentsOfDirectory(atPath: mount.path),
@@ -353,6 +359,23 @@ final class SparseDisk: DiskImage {
         return total
     }
 
+    // MARK: - Backups
+
+    /// Marks the image so Time Machine skips it. The mark is on the image itself, needs no admin
+    /// rights, and stays with it when it is renamed or resized; some ways of changing a file
+    /// drop it, so it's set again on every attach. Without it the disk still opens.
+    func keepOutOfBackups() {
+        var url = image
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do {
+            try url.setResourceValues(values)
+        } catch {
+            let e = error as NSError // its description names the file
+            log("the disk couldn't be kept out of Time Machine (\(e.domain) \(e.code)); trying again on the next attach")
+        }
+    }
+
     // MARK: - Giving space back
 
     /// Marks a reclaim under way, so one cut short (a crash, a power cut) is finished by the
@@ -382,7 +405,7 @@ final class SparseDisk: DiskImage {
     /// the disk, trying for a while in case the attach was still under way. It unmounts first:
     /// that takes effect at once, where detaching the image can wait several seconds on a
     /// system that still expects an answer from the Shrug that died.
-    private static let watchdogScript = """
+    static let watchdogScript = """
     trap '' INT TERM HUP
     IFS= read -r word
     [ "$word" = closed ] && exit 0
@@ -401,30 +424,15 @@ final class SparseDisk: DiskImage {
     /// Started before the attach, so there's never a disk with nobody watching it.
     private func watch() throws {
         dismissWatchdog()
-        let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = ["-c", SparseDisk.watchdogScript, "shrug-disk-watch", mount.path]
-        let pipe = Pipe()
-        // Only Shrug may hold the writing end. A copy inherited by the helper itself, or by
-        // any other program Shrug starts, would keep the pipe open after Shrug is gone.
-        for end in [pipe.fileHandleForReading, pipe.fileHandleForWriting] { _ = fcntl(end.fileDescriptor, F_SETFD, FD_CLOEXEC) }
-        helper.standardInput = pipe
-        helper.standardOutput = FileHandle.nullDevice
-        helper.standardError = FileHandle.nullDevice
-        do {
-            try helper.run()
-        } catch {
-            throw ShrugError("Couldn't start the helper that ejects the disk if Shrug stops: \(error)")
-        }
-        watchdog = (helper, pipe)
+        watchdog = try DiskWatch(script: SparseDisk.watchdogScript, arguments: ["shrug-disk-watch", mount.path])
     }
 
+    /// Tells the helper Shrug is fine, and waits a moment for it to go. One that doesn't is
+    /// ended, so that a lock or a stop always carries on.
     private func dismissWatchdog() {
-        guard let (helper, pipe) = watchdog else { return }
-        watchdog = nil
-        try? pipe.fileHandleForWriting.write(contentsOf: Data("closed\n".utf8))
-        try? pipe.fileHandleForWriting.close()
-        helper.waitUntilExit()
+        guard let watchdog else { return }
+        self.watchdog = nil
+        if !watchdog.dismiss(grace: 5) { log("the disk's helper didn't go when told to, so it was ended") }
     }
 
     // MARK: - hdiutil
@@ -457,5 +465,50 @@ final class SparseDisk: DiskImage {
             let whole = parts.first { $0["content-hint"] as? String == "GUID_partition_scheme" } ?? parts.first
             return whole?["dev-entry"] as? String
         }
+    }
+}
+
+/// A helper process that waits on a pipe from Shrug (see `SparseDisk.watch`): told "closed",
+/// it goes; if the pipe closes without that, Shrug is gone and the helper does its job.
+final class DiskWatch {
+    let helper: Process
+    private let pipe = Pipe()
+    private let gone = DispatchSemaphore(value: 0)
+
+    init(script: String, arguments: [String]) throws {
+        helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", script] + arguments
+        // Only Shrug may hold the writing end. A copy inherited by the helper itself, or by
+        // any other program Shrug starts, would keep the pipe open after Shrug is gone.
+        for end in [pipe.fileHandleForReading, pipe.fileHandleForWriting] { _ = fcntl(end.fileDescriptor, F_SETFD, FD_CLOEXEC) }
+        helper.standardInput = pipe
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        // Called on a queue of Foundation's own once the helper is gone, so waiting for it
+        // needs no run loop. `waitUntilExit` does: it runs the waiting thread's run loop, and
+        // can wait for Foundation to finish with the process on the run loop of the thread
+        // that started it, here a worker thread of the disk's queue that never runs one. It
+        // then waits forever with the helper long gone: a stop on the main thread once did.
+        let gone = gone
+        helper.terminationHandler = { _ in gone.signal() }
+        do {
+            try helper.run()
+        } catch {
+            throw ShrugError("Couldn't start the helper that ejects the disk if Shrug stops: \(error)")
+        }
+    }
+
+    /// Tells the helper "closed" and waits up to `grace` seconds for it to go, from any thread
+    /// or queue. Past that it's ended, and this returns false.
+    @discardableResult
+    func dismiss(grace: TimeInterval) -> Bool {
+        try? pipe.fileHandleForWriting.write(contentsOf: Data("closed\n".utf8))
+        try? pipe.fileHandleForWriting.close()
+        if gone.wait(timeout: .now() + grace) == .success { return true }
+        // It ignores the signals that would ask it to stop, so it's killed.
+        if helper.isRunning { kill(helper.processIdentifier, SIGKILL) }
+        _ = gone.wait(timeout: .now() + 1)
+        return false
     }
 }

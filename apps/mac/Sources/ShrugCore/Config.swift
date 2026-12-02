@@ -73,6 +73,76 @@ public enum JSONFile {
     }
 }
 
+/// A record kept as two copies with the same content, so one that the disk (or a mistake in
+/// Shrug) damaged or lost is put right from the other. Each copy is written whole, the first
+/// before the second, so they are never both half-written, and after a crash between the two
+/// the first is the newer.
+public struct TwoCopies: Sendable {
+    public let first: URL
+    public let second: URL
+
+    public init(_ first: URL, _ second: URL) {
+        self.first = first
+        self.second = second
+    }
+
+    public var exist: Bool {
+        FileManager.default.fileExists(atPath: first.path) || FileManager.default.fileExists(atPath: second.path)
+    }
+
+    public func write(_ data: Data) throws {
+        try JSONFile.writeAtomically(data, to: first)
+        try JSONFile.writeAtomically(data, to: second)
+    }
+
+    /// What `read` found.
+    public struct Found<T> {
+        public let value: T
+        /// The first copy was missing or didn't open, so the second was used.
+        public let fromSecond: Bool
+        /// Both copies hold it now.
+        public let settled: Bool
+    }
+
+    /// The content of the first copy that `open` takes. The other is rewritten from it when it
+    /// is missing, doesn't open, or holds something else, so the pair heals; one that can't be
+    /// rewritten now is tried again next time. Nil when neither copy exists. When neither
+    /// opens, throws what `failed` makes of the errors, the first copy's first.
+    ///
+    /// `proves` says a copy that opens is known to be right. When it doesn't (the copy only
+    /// reads), and both open to different content, neither is rewritten: either may be the
+    /// damaged one.
+    public func read<T: Equatable>(proves: Bool = true, _ open: (Data) throws -> T,
+                                   failed: ([Error]) -> Error) throws -> Found<T>? {
+        let urls = [first, second]
+        var data: [Data?] = [nil, nil]
+        var values: [T?] = [nil, nil]
+        var errors: [Error] = []
+        for (i, url) in urls.enumerated() {
+            do {
+                let d = try Data(contentsOf: url)
+                data[i] = d
+                if i == 1, d == data[0] {
+                    values[1] = values[0]
+                    continue
+                }
+                values[i] = try open(d)
+            } catch {
+                if data[i] != nil || FileManager.default.fileExists(atPath: url.path) { errors.append(error) }
+            }
+        }
+        if data[0] == nil && data[1] == nil && errors.isEmpty { return nil }
+        let used = values[0] == nil ? 1 : 0
+        guard let value = values[used], let bytes = data[used] else { throw failed(errors) }
+        let other = 1 - used
+        var settled = data[other] == bytes
+        if !settled, values[other] == nil || values[other] == value || proves {
+            settled = (try? JSONFile.writeAtomically(bytes, to: urls[other])) != nil
+        }
+        return Found(value: value, fromSecond: used == 1, settled: settled)
+    }
+}
+
 public enum ISO8601 {
     private static let plain: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -157,7 +227,7 @@ public struct VaultRecord: Codable, Sendable {
 
 /// This Mac's copy of the vault keyring (so the password works offline) and its own local
 /// key, both wrapped with the Shrug password.
-public struct LocalKeys: Codable, Sendable {
+public struct LocalKeys: Codable, Equatable, Sendable {
     public var vault: Keyring
     public var local: Keyring
 

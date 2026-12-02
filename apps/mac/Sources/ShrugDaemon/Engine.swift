@@ -24,6 +24,10 @@ struct LocalState: Codable {
     /// another Mac added is only placed once you have. Nil in state saved before this existed:
     /// the links Shrug had placed (`recorded`) count as agreed to.
     var approved: Set<String>?
+    /// Link paths you removed on this Mac (`shrug remove`, or deleting the link). They stay in
+    /// the profile for your other Macs, and wait here, without a notice, until you agree to them
+    /// again. Nil in state saved before this existed.
+    var removed: Set<String>?
     /// Things worth telling you about, like a link waiting for you to choose.
     var notices: [String] = []
     var profileNames: [String] = []
@@ -52,17 +56,26 @@ struct Session {
     let generation: Int
 }
 
-/// Unlocking needs the Shrug password: there's no Touch ID copy of the keys on this Mac.
+/// Unlocking needs the Shrug password: Touch ID can't unlock now (no copy of the keys it may
+/// use, or you chose the password).
 public struct PasswordNeeded: Error, CustomStringConvertible {
     public var description: String { "Password needed" }
+}
+
+/// A lock came after this unlock was received and before it took effect, so Shrug stays locked
+/// (see `Engine.opened`).
+struct LockedMeanwhile: Error, CustomStringConvertible {
+    var description: String { "Shrug was locked again before it finished unlocking" }
 }
 
 /// Owns the lock state and the rules around it.
 ///
 /// Locked: no keys, no bucket credentials and no file names in memory, and no
 /// contact with the storage. Shrug locks when the screen locks, the Mac sleeps or you switch
-/// to another user. While locked, anything that needs a file asks Touch ID (or the Mac
-/// password) to unlock.
+/// to another user. While locked, a program that needs a file makes Shrug ask to unlock (a
+/// fingerprint, or the Shrug password where Touch ID can't unlock), unless you're away from
+/// the screen: behind the lock screen, or with another user at it, nobody could answer, so the
+/// program is refused without asking. The Mac's password never unlocks.
 ///
 /// The one exception: on a network you trust (`shrug trust`), a screen lock doesn't lock
 /// Shrug. It stays unlocked until the Mac leaves that network, sleeps, or you switch users.
@@ -82,6 +95,9 @@ public final class Engine {
     let lock = NSRecursiveLock()
     /// One Touch ID prompt at a time.
     let promptLock = NSLock()
+    /// One unlock at a time between finding Shrug locked and unlocking it (see `opened`), so two
+    /// never open the files at once. Taken after `promptLock`, before `lock`; locking never waits for it.
+    let openLock = NSLock()
     let reconcileLock = NSLock()
 
     private var _unlocked = false
@@ -90,8 +106,13 @@ public final class Engine {
     private var _store: Store?
     private var _state: LocalState?
     private var _storage: ObjectStorage?
+    /// Moves on at every lock, and when an unlock takes effect. The last lock or unlock received
+    /// is the state Shrug ends in: an unlock gives up if this moved on since it was received and
+    /// Shrug is still locked, which only a lock since then leaves it (see `opened`).
     private var generation = 0
     private var deniedUntil: Date?
+    /// A program was refused while you were away, and that was recorded (see `awayFromScreen`).
+    private var refusedWhileAway = false
     private var globalEpoch: UInt64 = 0
     var lastEventText: String?
     private var previewers: [String: (Bool, Date)] = [:]
@@ -103,6 +124,8 @@ public final class Engine {
     private var heldBy: String?
     /// Whether to ask to unlock when you're back at the screen (see `lockNow`).
     private var reopen = Reopen.no
+    /// Notices from while Shrug was locked, told once it unlocks (see `notifyWhenUnlocked`).
+    private var untold: [String] = []
     var mounted = false
 
     var fs: VaultFS!
@@ -119,10 +142,18 @@ public final class Engine {
     public var onChange: (() -> Void)?
 
     /// Asks for the Shrug password when a program needs ~/Shrug and Touch ID can't unlock
-    /// (you chose the password, no fingerprint in reach, Touch ID not set up). Gets what the
-    /// program is doing; calls `done` once the question is closed, after unlocking if it was
-    /// answered. The menu bar app shows a dialog; without it, access is refused quietly.
+    /// (you chose the password, no fingerprint in reach, no copy of the keys Touch ID may
+    /// use). Gets what the program is doing; calls `done` once the question is closed, after
+    /// unlocking if it was answered. The menu bar app shows a dialog; without it, access is
+    /// refused quietly. Not asked while you're away from the screen (see `unlockForAccess`).
     public var askPassword: ((_ why: String, _ done: @escaping () -> Void) -> Void)?
+
+    /// Stops the app, as a signal does, when `shrug quit` asks: called on the socket's thread once
+    /// the answer is sent.
+    public var onQuit: (() -> Void)?
+
+    /// Opening at login, through macOS; tests stand in for it.
+    var loginItem = LoginItem.system
 
     /// Seconds between passes over the bucket while unlocked (SHRUG_SYNC_SECONDS).
     let syncInterval: Int
@@ -156,14 +187,18 @@ public final class Engine {
         _ = try? logHandle?.seekToEnd()
         fs = VaultFS(engine: self)
         replicator = Replicator(engine: self)
-        self.disk = WorkDisk(engine: self, image: disk ?? SparseDisk(paths: paths))
+        self.disk = WorkDisk(engine: self, image: disk ?? SparseDisk(paths: paths, log: { [weak self] in self?.log($0) }))
     }
 
     // MARK: - Lifecycle
 
     public func start() throws {
         let ipc = IPCServer(socket: paths.socket, engine: self)
-        try ipc.start()
+        // The socket comes first: taking it means no other Shrug runs here, so what the last
+        // run left of the disk can go. That's done before any request is handled (those that
+        // come meanwhile wait), so an unlock arriving now attaches the disk after the reset,
+        // never before it to be ejected.
+        try ipc.start(beforeAccepting: { disk.reset() })
         self.ipc = ipc
 
         let server = NFSServer(fs: fs)
@@ -178,7 +213,6 @@ public final class Engine {
             log("\(error)")
             lastEventText = "\(error)"
         }
-        disk.reset()
 
         let distributed = DistributedNotificationCenter.default()
         observers.append((distributed, distributed.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil,
@@ -212,15 +246,24 @@ public final class Engine {
         log("started")
     }
 
+    /// Undoes what `start` got to, and no more: also on an engine whose start failed halfway,
+    /// and a second time. Without the socket nothing was started, and the folder and the disk
+    /// may be another running Shrug's ("Shrug is already running"): they're left alone. Called
+    /// on the main thread, never while `start` runs (see ShrugApp/main.swift).
     public func stop() {
+        guard let ipc else { return }
         lockNow("Shrug quit")
         timer?.cancel()
+        timer = nil
         if mounted { Mounter.unmount(paths.mount) }
         mounted = false
         Mounter.seal(paths.mount)
         nfs?.stop()
-        ipc?.stop()
+        nfs = nil
+        ipc.stop()
+        self.ipc = nil
         for (center, o) in observers { center.removeObserver(o) }
+        observers = []
         log("stopped")
     }
 
@@ -244,11 +287,46 @@ public final class Engine {
         changed()
     }
 
-    /// Something to tell you once. It stays in status and the menu until newer ones push it out.
+    /// Something to tell you once. It stays in status and the menu until you've read it (see
+    /// `readNotice`), or 20 newer ones push it out.
     func notify(_ note: String) {
         updateState { st in
             if !st.notices.contains(note) { st.notices = Array((st.notices + [note]).suffix(20)) }
         }
+    }
+
+    /// You've read this notice (chosen it in the menu): it goes for good. Found by its text under
+    /// the state's lock, so a notice added meanwhile stays.
+    public func readNotice(_ note: String) {
+        updateState { $0.notices.removeAll { $0 == note } }
+    }
+
+    /// Removes every notice, and returns them, oldest first.
+    func clearNotices() -> [String] {
+        var cleared: [String] = []
+        updateState {
+            cleared = $0.notices
+            $0.notices = []
+        }
+        return cleared
+    }
+
+    /// The same, for what is found while Shrug is still locked: notices are kept in the
+    /// settings, which only an unlock opens. Told now if Shrug is unlocked, else at the next
+    /// unlock, even if this one fails.
+    func notifyWhenUnlocked(_ note: String) {
+        lock.lock()
+        if !untold.contains(note) { untold.append(note) }
+        lock.unlock()
+        tellUntold()
+    }
+
+    private func tellUntold() {
+        lock.lock()
+        let notes = _unlocked ? untold : []
+        if _unlocked { untold = [] }
+        lock.unlock()
+        for note in notes { notify(note) }
     }
 
     // MARK: - State access
@@ -307,7 +385,7 @@ public final class Engine {
     }
 
     static func readState(_ paths: ShrugPaths, key: SymmetricKey) throws -> LocalState {
-        guard let plain = try SealedFile.state.read(paths, key: key) else { throw ShrugError("This Mac's Shrug settings are missing") }
+        guard let plain = try SealedFile.state.read(paths, key: key) else { throw ShrugError(SealedFile.bothMissing) }
         return try JSONFile.decode(LocalState.self, from: plain)
     }
 
@@ -324,14 +402,19 @@ public final class Engine {
             try unlockWithTouchID(reason: "unlock your vault")
             return
         }
-        let keys = try loadKeys()
-        let cache = KEKCache()
-        let master = try keys.vault.open(password: password, cache: cache)
-        let local = try keys.local.open(password: password, cache: cache)
+        let received = currentGeneration
+        let (master, local) = try openKeys(password: password)
         if !touchID.isEnrolled {
             do { try touchID.enroll(secret: master.rawData + local.rawData) } catch { log("Touch ID enroll: \(error)") }
         }
-        try opened(master, local)
+        try opened(master, local, received: received)
+    }
+
+    /// Taken when an unlock is received (see `opened`).
+    var currentGeneration: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
     }
 
     /// Throws PasswordNeeded when only the Shrug password can unlock now. A copy that can never
@@ -347,31 +430,54 @@ public final class Engine {
         } catch TouchIDError.usePassword {
             throw PasswordNeeded()
         }
+        // Received once the finger is accepted, not when the prompt went up.
+        let received = currentGeneration
         guard keys.count == 64 else {
             touchID.remove()
             throw PasswordNeeded()
         }
-        try opened(SymmetricKey(data: keys.prefix(32)), SymmetricKey(data: keys.suffix(32)))
+        try opened(SymmetricKey(data: keys.prefix(32)), SymmetricKey(data: keys.suffix(32)), received: received)
     }
 
     /// Everything an unlock does once the keys are known. This Mac's files are brought to the
     /// current format first; the vault follows in the first pass.
-    func opened(_ master: SymmetricKey, _ local: SymmetricKey) throws {
+    ///
+    /// The last lock or unlock received is the state Shrug ends in. `received` is the generation
+    /// when this unlock was received: the password given, the finger accepted. If a lock came
+    /// since, the unlock gives up, at the latest where it would take effect, with LockedMeanwhile:
+    /// nothing of it stays in memory, and what it already put right on disk stays put right.
+    func opened(_ master: SymmetricKey, _ local: SymmetricKey, received: Int) throws {
+        openLock.lock()
+        defer { openLock.unlock() }
         lock.lock()
-        let already = _unlocked
+        let (already, lockedSince) = (_unlocked, generation != received)
         lock.unlock()
         if already { return }
+        if lockedSince { throw gaveUp() }
         let vault = VaultKeys(master: master)
-        try Migrations.upgradeLocal(paths, keys: vault, localKey: local, log: log)
-        let state = try Engine.readState(paths, key: local)
-        let store = try Store(paths: paths, keys: vault, localKey: local, clock: clock)
-        if store.ignoredJournalBytes > 0 {
-            log("the index journal ended in \(store.ignoredJournalBytes) bytes that don't belong to it (a crash while saving); they were left out")
+        // Before the upgrade, which may be what reads them, so that you're told if their copy stood in.
+        if try SealedFile.settings(paths, key: local)?.fromSecond == true {
+            log("the settings didn't open; their copy did and replaced them")
+            notifyWhenUnlocked(SealedFile.copyUsed)
         }
+        try Migrations.upgradeLocal(paths, keys: vault, localKey: local, log: log)
+        var state = try Engine.readState(paths, key: local)
+        let store = try Store(paths: paths, keys: vault, localKey: local, clock: clock, macName: state.deviceName)
+        let lostLinks = store.repair.mayHaveLost ? Engine.afterRepair(&state, store) : 0
+        // Saved before the repaired index: a crash between the two repeats the repair, which
+        // finds the same, and never leaves a repaired index with links that could still go.
+        if store.repair.mayHaveLost { try Engine.writeState(state, paths, key: local) }
+        try store.settle()
+        if let line = store.repair.logLine { log(line) }
+        if let note = store.repair.notice(in: paths.contract(paths.mount), lostLocalLinks: lostLinks) { notifyWhenUnlocked(note) }
         let storage = try Storage.make(state.storage, state.credentials)
         let screenNow = screen.current()
         lock.lock()
-        if _unlocked { return lock.unlock() }
+        guard generation == received else {
+            lock.unlock()
+            store.close()
+            throw gaveUp()
+        }
         lastScreen = screenNow
         _keys = vault
         _localKey = local
@@ -382,6 +488,7 @@ public final class Engine {
         generation += 1
         globalEpoch += 1 // a listing made while locked is out of date now
         deniedUntil = nil
+        refusedWhileAway = false
         reconcileDue = true
         passDue = clock.now()
         reopen = .no
@@ -389,27 +496,113 @@ public final class Engine {
         disk.open(key: WorkDisk.key(local))
         lock.unlock()
         event("Unlocked")
+        tellUntold()
         protectKeys()
+    }
+
+    private func gaveUp() -> LockedMeanwhile {
+        log("an unlock gave up: Shrug was locked meanwhile")
+        return LockedMeanwhile()
+    }
+
+    /// After the check at unlock changed what the index holds, or reading it lost records (see
+    /// StoreCheck): until a pass has seen the bucket again, links are left alone, and a link
+    /// whose file is missing now waits for it. Such a link only counts as agreed to, no longer
+    /// as placed by Shrug, so `reconcile` can't take it for one you deleted and remove it from
+    /// the profile. Returns how many links to local/ files lost their file.
+    static func afterRepair(_ state: inout LocalState, _ store: Store) -> Int {
+        state.everSynced = false
+        var lostLocal = 0
+        for (path, target) in state.recorded.sorted(by: { $0.key < $1.key }) where store.entry(target)?.kind != .file {
+            state.recorded[path] = nil
+            state.approved = (state.approved ?? []).union([path])
+            if Store.fileClass(target) == .local { lostLocal += 1 }
+        }
+        return lostLocal
     }
 
     // MARK: - keyring.json
 
-    /// This Mac's keys, still wrapped with the Shrug password.
-    func loadKeys() throws -> LocalKeys {
-        switch try JSONFile.load(KeyringFile.self, from: paths.keyringFile) {
+    /// keyring.json and its copy (see TwoCopies).
+    var keysFile: TwoCopies { TwoCopies(paths.keyringFile, paths.keyringCopy) }
+
+    static let keysUnusable = "This Mac's keys file is damaged, and there is no good copy of it. Move ~/.shrug away "
+        + "and run ./setup to join your vault again: what reached the storage comes back, files in local/ and "
+        + "~/ShrugDisk don't."
+    static let keysElsewhere = "This Mac's security chip can't open ~/.shrug/keyring.json (was ~/.shrug copied from another Mac?). Move ~/.shrug away and run ./setup to join your vault again; files in local/ and ~/ShrugDisk don't come back."
+    /// Told once the first copy of keyring.json couldn't be used.
+    static let keysCopyUsed = "This Mac's keys file was damaged or missing, so Shrug used its copy and repaired it. "
+        + "Nothing was lost and nothing is needed from you."
+
+    /// Why a copy of keyring.json didn't open.
+    private enum KeysProblem: Error {
+        case damaged, chip
+        case password(Error)
+    }
+
+    /// This Mac's vault and local keys, opened with the Shrug password.
+    func openKeys(password: String) throws -> (master: SymmetricKey, local: SymmetricKey) {
+        let cache = KEKCache()
+        let keys = try readKeys(password: password, cache: cache)
+        return (try keys.vault.open(password: password, cache: cache), try keys.local.open(password: password, cache: cache))
+    }
+
+    /// This Mac's keys, still wrapped with the password, if the password opens them.
+    func readKeys(password: String, cache: KEKCache = KEKCache()) throws -> LocalKeys {
+        try readKeyCopies(password: password, cache: cache).value
+    }
+
+    /// The first copy of keyring.json that opens; the other is put right from it. With the
+    /// password, a copy only opens if the password opens it. Without, a plain copy (no chip)
+    /// can be damaged and still read, so when both read but differ, neither is rewritten until
+    /// an unlock by password.
+    private func readKeyCopies(password: String?, cache: KEKCache) throws -> TwoCopies.Found<LocalKeys> {
+        let found = try keysFile.read(proves: password != nil, { data in
+            let keys = try self.decodeKeys(data)
+            if let password {
+                do {
+                    _ = try keys.vault.open(password: password, cache: cache)
+                    _ = try keys.local.open(password: password, cache: cache)
+                } catch {
+                    throw KeysProblem.password(error)
+                }
+            }
+            return keys
+        }, failed: { errors in
+            // A copy that only the password refused opens with the right one.
+            for case KeysProblem.password(let error) in errors { return error }
+            for case KeysProblem.chip in errors { return ShrugError(Engine.keysElsewhere) }
+            return ShrugError(Engine.keysUnusable)
+        })
+        guard let found else { throw ShrugError("Not set up yet: run ./setup") }
+        if found.fromSecond {
+            log("the keys file didn't open; its copy did and replaced it")
+            notifyWhenUnlocked(Engine.keysCopyUsed)
+        }
+        return found
+    }
+
+    private func decodeKeys(_ data: Data) throws -> LocalKeys {
+        guard let file = try? JSONFile.decode(KeyringFile.self, from: data) else { throw KeysProblem.damaged }
+        switch file {
         case .plain(let keys):
             return keys
         case .chip(let sealed):
-            guard chip.isAvailable, let plain = try? chip.open(sealed) else {
-                throw ShrugError("This Mac's security chip can't open ~/.shrug/keyring.json (was ~/.shrug copied from another Mac?). Move ~/.shrug away and run ./setup to join your vault again; files in local/ don't come back.")
-            }
-            return try JSONFile.decode(LocalKeys.self, from: plain)
+            guard chip.isAvailable, let plain = try? chip.open(sealed) else { throw KeysProblem.chip }
+            guard let keys = try? JSONFile.decode(LocalKeys.self, from: plain) else { throw KeysProblem.damaged }
+            return keys
         }
     }
 
-    /// Writes keyring.json, sealed by the security chip when this Mac has one.
+    /// Writes keyring.json and its copy, sealed by the security chip when this Mac has one.
     func saveKeys(_ keys: LocalKeys) throws {
-        try JSONFile.save(sealedIfPossible(keys), to: paths.keyringFile)
+        try writeKeys(sealedIfPossible(keys))
+    }
+
+    private func writeKeys(_ file: KeyringFile) throws {
+        var data = try JSONFile.encode(file)
+        data.append(0x0A)
+        try keysFile.write(data)
     }
 
     /// If the chip fails, the password alone protects the keys, as on a Mac without one,
@@ -424,15 +617,22 @@ public final class Engine {
         }
     }
 
-    /// Seals a keyring.json that isn't sealed yet: one from before Shrug used the chip, or
-    /// one written while the chip failed. Copies made before then (backups) stay as they were.
+    /// After every unlock: puts keyring.json and its copy right (see `readKeys`), and seals them
+    /// if they aren't yet: from before Shrug used the chip, or written while the chip failed.
+    /// Copies made before then (backups) stay as they were.
     func protectKeys() {
-        guard chip.isAvailable, case .plain(let keys)? = try? JSONFile.load(KeyringFile.self, from: paths.keyringFile)
+        let found: TwoCopies.Found<LocalKeys>
+        do {
+            found = try readKeyCopies(password: nil, cache: KEKCache())
+        } catch {
+            return log("reading keyring.json after unlocking failed: \(error)")
+        }
+        guard found.settled, chip.isAvailable, case .plain? = try? JSONFile.load(KeyringFile.self, from: paths.keyringFile)
         else { return }
-        let file = sealedIfPossible(keys)
+        let file = sealedIfPossible(found.value)
         guard case .chip = file else { return }
         do {
-            try JSONFile.save(file, to: paths.keyringFile)
+            try writeKeys(file)
             log("sealed keyring.json with this Mac's security chip")
         } catch {
             log("saving keyring.json failed: \(error)")
@@ -505,6 +705,7 @@ public final class Engine {
     func screenUnlocked() {
         lock.lock()
         let waiting = reopen != .no
+        refusedWhileAway = false
         lock.unlock()
         if waiting { askToReopen() }
     }
@@ -552,20 +753,25 @@ public final class Engine {
     }
 
     /// For the virtual folder: unlock with Touch ID if possible, else with the Shrug password
-    /// if the menu bar app can ask for it, else refuse quietly.
+    /// if the menu bar app can ask for it, else refuse quietly. While you're away from the
+    /// screen, refuse without asking: nobody could answer, and a password dialog would still be
+    /// waiting when you're back. The first access once the screen is yours again asks.
     /// The NFS request doesn't say which program sent it, so the prompt can't either:
     /// "Shrug is trying to unlock because a program is <doing> <path>."
     func unlockForAccess(_ doing: String, _ path: String) -> Bool {
         if isUnlocked { return true }
         guard !refusing, touchID.isEnrolled || askPassword != nil else { return false }
+        let why = "a program is \(doing) \(Engine.shown(path))"
+        if awayFromScreen(why) { return false }
         promptLock.lock()
         defer { promptLock.unlock() }
         if isUnlocked { return true }
         // Waited behind a prompt that was just cancelled: don't ask again right away.
         if refusing { return false }
+        // Or the screen locked meanwhile.
+        if awayFromScreen(why) { return false }
         // The program gives up after about 30 seconds, whichever way it's asked.
         let deadline = Date().addingTimeInterval(accessPromptTimeout)
-        let why = "a program is \(doing) \(Engine.shown(path))"
         do {
             guard touchID.isEnrolled else { throw PasswordNeeded() }
             try unlockWithTouchID(reason: "unlock because \(why)", timeout: accessPromptTimeout)
@@ -578,6 +784,21 @@ public final class Engine {
         lock.unlock()
         event("Stayed locked: \(why)", log: "stayed locked")
         return false
+    }
+
+    /// Whether the lock screen or the login window is up, or another user is at the screen.
+    /// The first refusal for it is recorded, not every one: a program that keeps trying would
+    /// fill the log. The screen being yours again (or an unlock) starts over. Not knowing
+    /// (outside a login session) isn't away: Shrug asks, as it always has.
+    private func awayFromScreen(_ why: String) -> Bool {
+        guard let now = screen.current() else { return false }
+        let away = now.locked || !now.ours
+        lock.lock()
+        let first = away && !refusedWhileAway
+        refusedWhileAway = away
+        lock.unlock()
+        if first { event("Stayed locked while you were away: \(why)", log: "stayed locked while away from the screen") }
+        return away
     }
 
     /// Asks for the Shrug password (see `askPassword`) and waits for the answer, but not past

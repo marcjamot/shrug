@@ -77,13 +77,16 @@ final class IndexTests: ShrugTestCase {
         let cut = try Data(contentsOf: a.paths.journalFile)
         try cut.prefix(whole.count + (cut.count - whole.count) / 2).write(to: a.paths.journalFile)
         let b = try restarted(a)
-        XCTAssertEqual(try b.names("local"), ["one", "two"], "what was saved whole is there")
+        XCTAssertEqual(try b.names("local"), ["one", "recovered", "two"], "what was saved whole is there")
         XCTAssertGreaterThan(b.store.ignoredJournalBytes, 0)
+        // The record that named the last file is lost, not its content (see StoreCheck).
+        let recovered = b.store.tree("local/recovered").filter { $0.1.kind == .file }.map(\.0)
+        XCTAssertEqual(try recovered.map { try b.text($0) }, ["3"])
 
         // The next change follows the last good record, not the damage.
         try b.write("local/four", Data("4".utf8))
         let c = try restarted(b)
-        XCTAssertEqual(try c.names("local"), ["four", "one", "two"])
+        XCTAssertEqual(try c.names("local"), ["four", "one", "recovered", "two"])
         XCTAssertEqual(c.store.ignoredJournalBytes, 0)
 
         // Bytes that were never a record.
@@ -92,7 +95,7 @@ final class IndexTests: ShrugTestCase {
         try handle.write(contentsOf: Data(repeating: 0, count: 500))
         try handle.close()
         let d = try restarted(c)
-        XCTAssertEqual(try d.names("local"), ["four", "one", "two"])
+        XCTAssertEqual(try d.names("local"), ["four", "one", "recovered", "two"])
         XCTAssertEqual(d.store.ignoredJournalBytes, 500)
     }
 
@@ -314,29 +317,41 @@ final class IndexTests: ShrugTestCase {
         }
     }
 
-    func testManySmallFilesStayQuick() throws {
+    /// 500 rounds of new files in `project`, as a build makes them, and the bytes they added to
+    /// the journal. The index itself must not be written again.
+    func journalBytesForNewFiles(_ a: Mac, in project: String, line: UInt = #line) throws -> Int {
+        let index = try Data(contentsOf: a.paths.indexFile)
+        let journal = size(a.paths.journalFile)
+        for i in 0..<500 {
+            let dir = "\(project)/mod\(i % 20)"
+            if i < 20 { try a.mkdirs(dir) }
+            try a.write("\(dir)/file\(i).c", Data("int f\(i)(void) { return \(i); }\n".utf8))
+            try a.write("\(dir)/._file\(i).c", bytes(4096)) // as macOS adds for extended attributes
+            guard case .failure(.noent) = a.fs.lookup(try a.lookup(dir), "missing\(i)") else {
+                XCTFail(line: line)
+                return -1
+            }
+        }
+        XCTAssertEqual(try a.names("\(project)/mod7").count, 25, "the files, without what macOS added", line: line)
+        XCTAssertEqual(try Data(contentsOf: a.paths.indexFile), index, "the index isn't written again", line: line)
+        return size(a.paths.journalFile) - journal
+    }
+
+    /// A few thousand files already there: what each change costs must not depend on them. The
+    /// same changes add the same bytes to the journal with 3,000 entries as with almost none, and never
+    /// write the index. A slowdown that is pure computation, with no extra disk work, is not caught here.
+    func testWhatAChangeSavesDoesNotGrowWithTheFilesAlreadyThere() throws {
         let a = try oneMac()
-        // A few thousand files already there: what each change costs must not depend on them.
+        // Two folders whose names are as long, so their records are too.
+        let few = try journalBytesForNewFiles(a, in: "local/first")
         for i in 0..<3000 {
             a.store.set("synced/old/dir\(i % 50)/file\(i).txt", Entry(kind: .file, at: time.clock.nowMs))
         }
         a.store.save()
-        let index = try Data(contentsOf: a.paths.indexFile)
-
-        let start = Date()
-        for i in 0..<500 {
-            let dir = "local/project/mod\(i % 20)"
-            if i < 20 { try a.mkdirs(dir) }
-            try a.write("\(dir)/file\(i).c", Data("int f\(i)(void) { return \(i); }\n".utf8))
-            try a.write("\(dir)/._file\(i).c", bytes(4096)) // as macOS adds for extended attributes
-            guard case .failure(.noent) = a.fs.lookup(try a.lookup(dir), "missing\(i)") else { return XCTFail() }
-        }
-        XCTAssertEqual(try a.names("local/project/mod7").count, 25, "the files, without what macOS added")
+        let many = try journalBytesForNewFiles(a, in: "local/later")
+        XCTAssertGreaterThanOrEqual(few, 500 * SavedIndex.padding, "every new file is saved")
+        XCTAssertEqual(many, few, "500 new files among 3,000 entries cost the journal what they cost among none")
         for i in 0..<500 { XCTAssertEqual(try a.fs.getattr(a.lookup("synced/old/dir\(i % 50)")).get().type, .directory) }
-        let elapsed = Date().timeIntervalSince(start)
-        // A hundredth of what rewriting the index for every change took.
-        XCTAssertLessThan(elapsed, 5, "1,000 new files among 3,000")
-        XCTAssertEqual(try Data(contentsOf: a.paths.indexFile), index)
     }
 
     // MARK: - ._ files

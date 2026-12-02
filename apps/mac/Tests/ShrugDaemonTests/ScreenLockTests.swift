@@ -91,4 +91,118 @@ final class ScreenLockTests: ShrugTestCase {
         a.engine.checkScreen()
         XCTAssertTrue(a.engine.isUnlocked, "what the screen did while locked doesn't count after unlocking")
     }
+
+    // MARK: - Away from the screen
+
+    /// The questions a locked Mac asks: fingerprint prompts, and password dialogs (each closed
+    /// unanswered at once).
+    final class Questions: @unchecked Sendable {
+        let touch = FakeTouchID()
+        private let lock = NSLock()
+        private var asked: [String] = []
+
+        var passwords: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return asked
+        }
+
+        func askPassword(_ why: String, _ done: @escaping () -> Void) {
+            lock.lock()
+            asked.append(why)
+            lock.unlock()
+            done()
+        }
+    }
+
+    /// A set-up Mac with a Touch ID copy and a file, locked; its screen; what it asks.
+    func lockedMac() throws -> (Mac, FakeScreen, Questions) {
+        let screen = FakeScreen()
+        let q = Questions()
+        let a = mac("a", touchID: q.touch, screen: screen.watch)
+        _ = try a.engine.setup(storage, nil, password: password, deviceName: "a", create: true)
+        try a.write("synced/key", Data("secret".utf8))
+        a.engine.lockNow("test")
+        a.engine.askPassword = q.askPassword
+        return (a, screen, q)
+    }
+
+    /// Where Touch ID would hand over to the password, neither is asked.
+    func assertRefusedWithoutAsking(_ away: ScreenState, file: StaticString = #filePath, line: UInt = #line) throws {
+        let (a, screen, q) = try lockedMac()
+        q.touch.answering { throw TouchIDError.usePassword("no fingerprint in reach") }
+        screen.show(away)
+        guard case .failure(.acces) = a.fs.lookup(3, "key") else {
+            return XCTFail("refused, as after a refusal", file: file, line: line)
+        }
+        XCTAssertFalse(a.engine.isUnlocked, file: file, line: line)
+        XCTAssertEqual(q.touch.prompts, [], "no fingerprint prompt nobody can answer", file: file, line: line)
+        XCTAssertEqual(q.passwords, [], "and no password dialog waiting when you're back", file: file, line: line)
+    }
+
+    func testBehindTheLockScreenAProgramIsRefusedWithoutAsking() throws {
+        try assertRefusedWithoutAsking(ScreenLockTests.locked)
+    }
+
+    func testWithAnotherUserAtTheScreenAProgramIsRefusedWithoutAsking() throws {
+        try assertRefusedWithoutAsking(ScreenLockTests.otherUser)
+    }
+
+    func testBackAtTheScreenTheNextAccessAsks() throws {
+        let (a, screen, q) = try lockedMac()
+        q.touch.answering { throw TouchIDError.cancelled }
+        screen.show(ScreenLockTests.locked)
+        for _ in 0..<5 {
+            guard case .failure(.acces) = a.fs.lookup(3, "key") else { return XCTFail("refused") }
+            time.advance(1)
+        }
+
+        screen.show(ScreenLockTests.open)
+        q.touch.answering {}
+        guard case .success = a.fs.lookup(3, "key") else { return XCTFail("asks at once: no refusal carried over") }
+        XCTAssertEqual(q.touch.prompts.count, 1)
+        XCTAssertTrue(a.engine.isUnlocked)
+    }
+
+    func testNotKnowingTheScreenAsksAsBefore() throws {
+        let (a, screen, q) = try lockedMac()
+        screen.show(nil)
+        guard case .success = a.fs.lookup(3, "key") else { return XCTFail("a fingerprint unlocks") }
+        XCTAssertEqual(q.touch.prompts.count, 1, "macOS not saying anything is not a reason to refuse")
+    }
+
+    func testRefusalsAwayFromTheScreenAreRecordedOnce() throws {
+        let (a, screen, q) = try lockedMac()
+        q.touch.answering { throw TouchIDError.cancelled }
+        func recorded() throws -> Int {
+            try String(contentsOf: a.paths.logFile, encoding: .utf8)
+                .split(separator: "\n").filter { $0.contains("stayed locked") }.count
+        }
+        var redrawn = 0
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        a.engine.onChange = { redrawn += 1 }
+
+        // A background program reading every second, while you're away.
+        screen.show(ScreenLockTests.locked)
+        for _ in 0..<30 {
+            _ = a.fs.lookup(3, "key")
+            time.advance(1)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(try recorded(), 1, "one line in the log, not one per read")
+        XCTAssertEqual(redrawn, 1, "one redraw of the menu")
+        let shown = try XCTUnwrap(a.engine.lastEventText)
+        XCTAssertTrue(shown.hasPrefix("Stayed locked"), shown)
+        XCTAssertFalse(try String(contentsOf: a.paths.logFile, encoding: .utf8).contains("synced/key"), "the log names no file")
+
+        // Back at the screen, then away again: that's a new time away.
+        screen.show(ScreenLockTests.open)
+        a.engine.screenUnlocked()
+        screen.show(ScreenLockTests.locked)
+        for _ in 0..<30 {
+            _ = a.fs.lookup(3, "key")
+            time.advance(1)
+        }
+        XCTAssertEqual(try recorded(), 2)
+    }
 }

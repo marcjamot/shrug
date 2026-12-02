@@ -362,7 +362,6 @@ final class VaultFS: NFSFileSystem {
         guard case .success(let (_, toPath)) = folder(toDir) else { return .failure(.acces) }
         let from = VaultFS.join(fromPath, fromName)
         let to = VaultFS.join(toPath, toName)
-        guard Store.fileClass(from) == Store.fileClass(to) else { return .failure(.xdev) }
         guard store.exists(from) else { return .failure(.noent) }
         if to == from || to.hasPrefix(from + "/") { return .failure(.inval) }
         let folder = store.isDirectory(from)
@@ -371,7 +370,15 @@ final class VaultFS: NFSFileSystem {
             return .failure(store.isDirectory(to) ? .isdir : .notdir)
         }
         guard store.canRename(from, to) else { return .failure(.xdev) }
-        // Moving a remote/ file means re-uploading it, so its content has to be here.
+        // Into or out of local/, each file is sealed again beside its old copy until the move is done.
+        if (Store.fileClass(from) == .local) != (Store.fileClass(to) == .local) {
+            let bytes = store.tree(from).filter { $0.1.kind == .file && !$0.1.unsaved }.reduce(Int64(0)) {
+                $0 + ObjectFormat.contentOffset + EncFormat.encryptedSize(plainSize: $1.1.size)
+            }
+            guard hasRoom(for: UInt64(bytes)) else { return .failure(.nospc) }
+        }
+        // Moving a remote/ file means uploading it again, or sealing it for local/, so its
+        // content has to be here.
         if Store.fileClass(from) == .remote {
             for (p, e) in store.tree(from) where e.kind == .file && !e.cached {
                 if let failure = ensureLocal(store, p) { return .failure(failure) }
@@ -414,16 +421,28 @@ final class VaultFS: NFSFileSystem {
                 return .failure(.io)
             }
         }
-        if let mode = attrs.mode {
-            store.update(path) { $0.mode = mode & 0o100 != 0 ? 0o700 : ($0.kind == .dir ? 0o700 : 0o600) }
-        }
+        let mode = attrs.mode.map { UInt16($0 & 0o777) }
+        let mtime: Date?
         switch attrs.mtime {
-        case .unchanged: break
-        case .serverTime: store.update(path) { $0.mtime = engine.clock.nowMs }
-        case .client(let t):
-            store.update(path) { $0.mtime = Date(timeIntervalSince1970: Double(t.sec) + Double(t.nsec) / 1e9).ms }
+        case .unchanged: mtime = nil
+        case .serverTime: mtime = engine.clock.nowMs
+        case .client(let t): mtime = Date(timeIntervalSince1970: Double(t.sec) + Double(t.nsec) / 1e9).ms
         }
-        return .success(())
+        guard mode != nil || mtime != nil else { return .success(()) }
+        var change = store.setDetails(path, mode: mode, mtime: mtime)
+        if change == .needsContent {
+            // New details go up with the file, so its content has to be here.
+            if let failure = ensureLocal(store, path) { return .failure(failure) }
+            change = store.setDetails(path, mode: mode, mtime: mtime)
+        }
+        switch change {
+        case .same, .kept: return .success(())
+        case .edited:
+            engine.localChange()
+            return .success(())
+        case .needsContent: return .failure(.io) // its copy went away again
+        case .refused: return .failure(.acces)
+        }
     }
 
     func fsstat() -> NFSFSStat {

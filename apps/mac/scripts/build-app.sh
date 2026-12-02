@@ -33,6 +33,8 @@ cat >"$APP/Contents/Info.plist" <<PLIST
 PLIST
 # Ad-hoc signature: enough for a personal build. The Touch ID key lives in the
 # Secure Enclave and is not tied to the signature, so rebuilding keeps it working.
-codesign --force --sign - "$APP/Contents/Helpers/shrug"
-codesign --force --sign - "$APP"
+# --options runtime (the hardened runtime) stops other programs from reading Shrug's
+# memory, and with it the keys, even for an admin.
+codesign --force --sign - --options runtime "$APP/Contents/Helpers/shrug"
+codesign --force --sign - --options runtime "$APP"
 echo "Built $APP"

@@ -17,7 +17,11 @@ import ShrugNFS
 /// - synced/ files live on this Mac and in the bucket. remote/ files live in the bucket; reading
 ///   streams just the chunks needed, and changes stay here only until uploaded.
 /// - A profile goes up only after the files its links point to, so other Macs never see a link
-///   before its file.
+///   before its file. Delete markers go up only once no profile waits, so other Macs never see a
+///   moved file's old path deleted while the profile still links to it.
+/// - A file that can't sync (a damaged copy here, an object the storage won't hand over) is left
+///   for the next pass and shown in status, and the rest goes on. Trouble with the storage as a
+///   whole ends the pass.
 final class Replicator {
     unowned let engine: Engine
     private let passLock = NSLock()
@@ -81,13 +85,32 @@ final class Replicator {
             guard engine.isCurrent(s) else { return }
             if try upgradeVault(s, objects) { objects = try listing(s) }
             try syncMacs(s, objects)
-            let linksChanged = try downloadProfile(s, objects)
-            try download(s, objects)
-            try upload(s, objects)
-            try uploadProfile(s)
+            var skipped: [Skipped] = []
+            var linksChanged = false
+            let profileFailed = try alone(s) { linksChanged = try downloadProfile(s, objects) }
+            if let why = profileFailed {
+                skipped.append(Skipped(what: "The profile", why: "couldn't download (\(why))", download: true))
+            }
+            let unknown = try download(s, objects, &skipped)
+            try upload(s, objects, skipping: unknown, markers: false, &skipped)
+            // Ours would replace one this Mac couldn't read: that waits too.
+            if profileFailed == nil, let why = try alone(s, { try uploadProfile(s) }) {
+                skipped.append(Skipped(what: "The profile", why: "couldn't upload (\(why))", download: false))
+            }
+            // Delete markers wait for the profile: a Mac seeing a moved file's old path deleted
+            // while the bucket's profile still links to it would take the file for deleted, and
+            // drop the link for every Mac.
+            if let st = engine.stateCopy(), !st.profileDirty || st.profile == nil {
+                try upload(s, objects, skipping: unknown, markers: true, &skipped)
+            }
             if linksChanged { engine.reconcileSoon() }
-            if engine.stateCopy()?.everSynced == false { engine.updateState { $0.everSynced = true } }
-            report(online: true, problem: nil, synced: true)
+            // A pass that couldn't take something doesn't know what the bucket holds.
+            if !skipped.contains(where: \.download), engine.stateCopy()?.everSynced == false {
+                engine.updateState { $0.everSynced = true }
+            }
+            logSkipped(skipped)
+            // The last sync stays the last time everything was in step.
+            report(online: true, problem: Replicator.problem(skipped), synced: skipped.isEmpty)
         } catch let e as StorageError {
             switch e {
             case .offline: report(online: false, problem: nil)
@@ -98,6 +121,65 @@ final class Replicator {
         } catch {
             report(online: true, problem: "\(error)")
         }
+    }
+
+    // MARK: - Files that couldn't sync
+
+    /// A file (or the profile) a pass left behind, to try again on the next. `what` may name the
+    /// file, for status; `why` doesn't, so it can go to the log.
+    struct Skipped {
+        let what: String
+        let why: String
+        let download: Bool
+    }
+
+    /// The last summary written to the log, so a file that keeps failing is logged once.
+    /// Only used during a pass.
+    private var loggedSkips: String?
+
+    /// Runs one file's step of a pass. A failure that concerns only that file comes back, so
+    /// the pass goes on without it. One that concerns the storage as a whole is thrown and ends
+    /// the pass: going on would only repeat it once per file.
+    private func alone(_ s: Session, _ step: () throws -> Void) throws -> String? {
+        do {
+            try step()
+            return nil
+        } catch StorageError.conflict {
+            engine.passSoon() // changed in the bucket meanwhile: the next pass looks at it first
+            return nil
+        } catch let e as StorageError {
+            if case .offline = e { throw e }
+            if case .denied = e { throw e }
+            // An answer about this object, or about every request (a certificate that's no
+            // longer trusted, say): it's this object's only if the storage still has the vault.
+            guard try s.storage.list(prefix: VaultKeys.keyringKey).contains(where: { $0.key == VaultKeys.keyringKey })
+            else { throw ShrugError("The storage has no Shrug vault") }
+            return "\(e)"
+        } catch let e as ShrugError {
+            return e.description // this Mac's copy of the file, or what the storage sent for it
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// What status shows: how many files are left behind, and the first one's reason.
+    static func problem(_ skipped: [Skipped]) -> String? {
+        guard let first = skipped.first else { return nil }
+        if skipped.count == 1 { return "1 file couldn't sync. \(first.what): \(first.why)" }
+        return "\(skipped.count) files couldn't sync. First, \(first.what): \(first.why)"
+    }
+
+    private func logSkipped(_ skipped: [Skipped]) {
+        var line: String?
+        if !skipped.isEmpty {
+            var reasons: [String] = []
+            for s in skipped where !reasons.contains(s.why) { reasons.append(s.why) }
+            let count = skipped.count == 1 ? "1 file" : "\(skipped.count) files"
+            line = "\(count) couldn't sync: " + reasons.prefix(3).joined(separator: "; ")
+        }
+        if line == loggedSkips { return }
+        engine.log(line ?? "every file synced again")
+        loggedSkips = line
     }
 
     private func listing(_ s: Session) throws -> [String: StoredObject] {
@@ -184,7 +266,12 @@ final class Replicator {
 
     private func uploadProfile(_ s: Session) throws {
         guard let st = engine.stateCopy(), st.profileDirty, let name = st.profile else { return }
-        if st.links.contains(where: { s.store.rawEntry($0.target)?.dirty == true }) { return } // its files go first
+        // Its files go first. Not a delete marker, which waits for the profile, nor a scratch
+        // file, which never goes up.
+        if st.links.contains(where: { link in
+            s.store.rawEntry(link.target).map { $0.dirty && $0.kind != .deleted } == true
+                && !Store.isScratch(Store.name(link.target))
+        }) { return }
         let key = s.keys.profileKey(name)
         let p = Profile(name: name, links: st.links, editedAt: st.profileEditedAt ?? engine.clock.nowMs)
         let version = try s.storage.put(key, data: s.keys.sealMeta(p, key: key), replacing: st.profileVersion)
@@ -196,17 +283,20 @@ final class Replicator {
 
     // MARK: - Files
 
-    private func download(_ s: Session, _ objects: [String: StoredObject]) throws {
+    /// Returns the keys of the objects it couldn't take.
+    private func download(_ s: Session, _ objects: [String: StoredObject], _ skipped: inout [Skipped]) throws -> Set<String> {
+        var failed: Set<String> = []
         for obj in objects.values.sorted(by: { $0.key < $1.key }) where obj.key.hasPrefix("f/") {
-            guard engine.isCurrent(s) else { return }
-            if let p = s.store.path(forObjectKey: obj.key), s.store.rawEntry(p)?.version == obj.version { continue }
-            do {
-                try take(obj, s)
-            } catch StorageError.conflict {
-                engine.passSoon() // replaced since the listing: the next pass sees the new one
+            guard engine.isCurrent(s) else { return failed }
+            let known = s.store.path(forObjectKey: obj.key)
+            if let known, s.store.rawEntry(known)?.version == obj.version { continue }
+            if let why = try alone(s, { try take(obj, s) }) {
+                failed.insert(obj.key)
+                skipped.append(Skipped(what: known ?? "A file in the storage", why: "couldn't download (\(why))", download: true))
             }
         }
         restoreMissing(s, objects)
+        return failed
     }
 
     /// Looks at one object this Mac hasn't seen, and uses it if it's newer than what's here.
@@ -295,15 +385,20 @@ final class Replicator {
         }
     }
 
-    private func upload(_ s: Session, _ objects: [String: StoredObject]) throws {
+    /// Uploads the files and folders waiting, or with `markers` the delete markers. Leaves out
+    /// the files whose objects this pass couldn't take: an upload would replace what it hasn't seen.
+    private func upload(_ s: Session, _ objects: [String: StoredObject], skipping unknown: Set<String>,
+                        markers: Bool, _ skipped: inout [Skipped]) throws {
         let now = engine.clock.now()
         for (path, e) in s.store.pending() {
             guard engine.isCurrent(s) else { return }
+            if markers && e.kind != .deleted { continue }
             if let at = e.changedAt, now.timeIntervalSince(at) < engine.debounce {
                 engine.localChange()
                 continue
             }
             let key = s.store.objectKey(path)
+            if unknown.contains(key) { continue }
             if Store.isScratch(Store.name(path)) {
                 // Never uploaded; a delete marker for one has nothing to replace.
                 if e.kind == .deleted && objects[key] == nil { s.store.drop(path) }
@@ -313,7 +408,8 @@ final class Replicator {
                 s.store.drop(path) // never reached the bucket
                 continue
             }
-            do {
+            if e.kind == .deleted && !markers { continue }
+            let why = try alone(s) {
                 if e.kind == .file {
                     try uploadFile(path, key, s)
                 } else {
@@ -323,9 +419,8 @@ final class Replicator {
                                                     replacing: e.version)
                     s.store.uploaded(path, gen: e.gen, version: version, sealedCopy: nil)
                 }
-            } catch StorageError.conflict {
-                engine.passSoon() // changed in the bucket meanwhile: the next pass looks at it first
             }
+            if let why { skipped.append(Skipped(what: path, why: "couldn't upload (\(why))", download: false)) }
         }
     }
 
@@ -342,7 +437,7 @@ final class Replicator {
             copy = try s.store.open(path, writable: false).reencrypt(to: sealed, prefix: ObjectFormat.blankPrefix())
         } catch {
             l.unlock()
-            throw error
+            throw ShrugError("this Mac's copy can't be read: \(error)")
         }
         l.unlock()
         let h = ObjectHeader(path: path, kind: .file, editedAt: e.editedAt, mtime: e.mtime, size: copy.size,

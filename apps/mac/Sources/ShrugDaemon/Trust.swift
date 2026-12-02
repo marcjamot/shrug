@@ -92,7 +92,7 @@ extension Engine {
     /// password if one is given. Unlocks too. PasswordNeeded when only the password will do.
     func confirm(_ reason: String, password: String?) throws {
         if let password {
-            _ = try loadKeys().vault.open(password: password, cache: KEKCache())
+            _ = try readKeys(password: password)
             try unlock(password: password)
             return
         }

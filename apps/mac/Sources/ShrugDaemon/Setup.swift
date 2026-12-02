@@ -54,8 +54,15 @@ extension Engine {
         // Last: the keyring is what makes this Mac count as set up.
         try saveKeys(LocalKeys(vault: vaultRing, local: localRing))
         do { try touchID.enroll(secret: master.rawData + local.rawData) } catch { log("Touch ID enroll: \(error)") }
-        try opened(master, local)
-        if let login = LoginItem.enable() { event(login) }
+        do {
+            try opened(master, local, received: currentGeneration)
+        } catch is LockedMeanwhile {
+            // Set up all the same: the next unlock carries on from here.
+            if let login = loginItem.enable() { event(login) }
+            throw ShrugError("This Mac is set up, but Shrug was locked again before it finished unlocking. "
+                + "Unlock it, then choose a profile with shrug use.")
+        }
+        if let login = loginItem.enable() { event(login) }
         guard let s = session() else { return [] }
         let names = (try? replicator.profileNames(s)) ?? []
         updateState { $0.profileNames = names }

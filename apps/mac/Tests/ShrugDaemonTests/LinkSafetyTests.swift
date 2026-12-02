@@ -23,23 +23,29 @@ final class LinkSafetyTests: ShrugTestCase {
         b.sync()
         b.engine.reconcile()
         XCTAssertEqual(b.engine.found(b.home(".zshenv"), "synced/zshenv"), .nothing, "nothing appears by itself")
-        XCTAssertTrue(b.engine.status().notices.contains { $0.contains("~/.zshenv") && $0.contains("shrug use work") })
+        XCTAssertEqual(b.engine.status().links.map(\.kind), [.needsYou], "it waits for you")
         XCTAssertEqual(b.engine.status().links.map(\.state), ["added on another Mac: 'shrug use work' to place it"])
 
-        guard case .confirm(let asked) = try b.engine.use("work", choices: [:]) else { return XCTFail("should ask") }
+        guard case .confirm(let asked) = try b.engine.use("work") else { return XCTFail("should ask") }
         XCTAssertEqual(asked, [Link(path: "~/.zshenv", target: "synced/zshenv")])
-        guard case .done = try b.engine.use("work", choices: [:], approve: []) else { return XCTFail() }
+        guard case .done = try b.engine.use("work", approve: []) else { return XCTFail() }
         XCTAssertEqual(b.engine.found(b.home(".zshenv"), "synced/zshenv"), .nothing, "saying no leaves it waiting")
-        guard case .confirm = try b.engine.use("work", choices: [:]) else { return XCTFail("and asks again next time") }
+        guard case .confirm = try b.engine.use("work") else { return XCTFail("and asks again next time") }
 
-        guard case .done = try b.engine.use("work", choices: [:], approve: ["~/.zshenv"]) else { return XCTFail() }
+        guard case .done = try b.engine.use("work", approve: ["~/.zshenv"]) else { return XCTFail() }
         XCTAssertEqual(b.engine.found(b.home(".zshenv"), "synced/zshenv"), .ourLink)
 
         // Agreeing lasts while the link stays in the profile, not if it leaves and comes back.
-        _ = try b.engine.remove(path: b.home(".zshenv").path)
-        b.sync()
+        a.engine.updateState {
+            $0.links = []
+            $0.profileDirty = true
+            $0.profileGen += 1
+            $0.profileEditedAt = a.engine.clock.nowMs
+        }
         a.sync()
-        XCTAssertEqual(a.engine.stateCopy()?.links, [])
+        b.sync()
+        b.engine.reconcile()
+        XCTAssertEqual(b.engine.found(b.home(".zshenv"), "synced/zshenv"), .nothing, "it left the profile")
         pushLink(from: a, Link(path: "~/.zshenv", target: "synced/zshenv"))
         b.sync()
         b.engine.reconcile()
@@ -50,7 +56,7 @@ final class LinkSafetyTests: ShrugTestCase {
     func testLinksPlacedBeforeAgreeingExistedStillCount() throws {
         let (a, b) = try twoMacsFollowing()
         try a.putHome(".kube/config", "context")
-        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil, choices: [:])
+        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil)
         a.sync()
         b.sync()
         try follow(b)
@@ -59,7 +65,7 @@ final class LinkSafetyTests: ShrugTestCase {
         b.engine.updateState { $0.approved = nil }
         b.engine.reconcile()
         XCTAssertEqual(b.engine.status().links.map(\.state), ["ok"])
-        guard case .done = try b.engine.use("work", choices: [:]) else { return XCTFail("nothing to ask") }
+        guard case .done = try b.engine.use("work") else { return XCTFail("nothing to ask") }
     }
 
     func testALinkFromElsewhereNeverTakesInThisMacsFile() throws {
@@ -100,7 +106,7 @@ final class LinkSafetyTests: ShrugTestCase {
         let (a, b) = try twoMacsFollowing()
         try a.putHome(".kube/config", "A's real kubeconfig")
         try b.putHome(".kube/config", "B's kubeconfig")
-        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil, choices: [:])
+        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil)
         a.sync() // the file waits out the debounce, and the link waits for the file
         b.sync()
         b.engine.reconcile()
@@ -141,18 +147,18 @@ final class LinkSafetyTests: ShrugTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: b.home("library/launchagents/evil2.plist").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: b.home("fine").path))
         XCTAssertTrue(b.engine.status().links.allSatisfy { $0.state.hasPrefix("not placed") })
-        XCTAssertTrue(b.engine.status().notices.contains { $0.contains("LaunchAgents") })
+        XCTAssertTrue(b.engine.status().links.allSatisfy { $0.kind == .needsYou }, "and each needs you")
         for link in unsafeLinks where link.path.hasPrefix("~/") && !link.path.contains("..") {
-            XCTAssertThrowsError(try a.engine.add(path: a.paths.expand(link.path).path, target: link.target, cls: nil, choices: [:]),
+            XCTAssertThrowsError(try a.engine.add(path: a.paths.expand(link.path).path, target: link.target, cls: nil),
                                  link.path)
         }
-        XCTAssertThrowsError(try a.engine.add(path: "/tmp/outside", target: nil, cls: nil, choices: [:]))
+        XCTAssertThrowsError(try a.engine.add(path: "/tmp/outside", target: nil, cls: nil))
     }
 
-    func testAnotherLinkInTheWayIsAsked() throws {
+    func testAnotherLinkInTheWayMovesAsALink() throws {
         let (a, b) = try twoMacsFollowing()
         try a.putHome(".gitconfig", "[user] name = A")
-        _ = try a.engine.add(path: a.home(".gitconfig").path, target: nil, cls: nil, choices: [:])
+        _ = try a.engine.add(path: a.home(".gitconfig").path, target: nil, cls: nil)
         a.sync()
 
         // B's ~/.gitconfig links into its dotfiles repo.
@@ -160,12 +166,85 @@ final class LinkSafetyTests: ShrugTestCase {
         try FileManager.default.createSymbolicLink(at: b.home(".gitconfig"), withDestinationURL: b.home("dotfiles/gitconfig"))
         b.sync()
         b.engine.reconcile()
-        XCTAssertEqual(b.engine.found(b.home(".gitconfig"), "synced/gitconfig"), .otherLink, "left alone until B chooses")
+        XCTAssertEqual(b.engine.found(b.home(".gitconfig"), "synced/gitconfig"), .otherLink, "left alone until B agrees")
 
-        guard case .collisions(let paths) = try follow(b) else { return XCTFail("should ask") }
-        XCTAssertEqual(paths, ["~/.gitconfig"])
-        guard case .done = try follow(b, choices: ["~/.gitconfig": .mine]) else { return XCTFail() }
+        guard case .done(let said) = try follow(b) else { return XCTFail("agreeing is the choice") }
+        XCTAssertTrue(said.contains("~/.gitconfig.old"), said)
         XCTAssertEqual(b.engine.found(b.home(".gitconfig"), "synced/gitconfig"), .ourLink)
-        XCTAssertEqual(try b.text("synced/gitconfig"), "[user] name = B", "B's version, read through its link")
+        XCTAssertEqual(try b.text("synced/gitconfig"), "[user] name = A", "Shrug's file is untouched")
+        // The link moved as a link: it still points into the dotfiles, which are untouched.
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: b.home(".gitconfig.old").path),
+                       b.home("dotfiles/gitconfig").path)
+        XCTAssertEqual(try String(contentsOf: b.home("dotfiles/gitconfig"), encoding: .utf8), "[user] name = B")
+    }
+
+    /// Agreeing to a link where this Mac has its own file: that file moves to <path>.old, or the
+    /// next free name, and nothing is overwritten.
+    func testAgreeingMovesThisMacsFileToOld() throws {
+        let (a, b) = try twoMacsFollowing()
+        try a.putHome(".ssh/config", "Host shrug")
+        try a.putHome(".aws/config", "[shrug]")
+        _ = try a.engine.add(path: a.home(".ssh/config").path, target: nil, cls: nil)
+        _ = try a.engine.add(path: a.home(".aws/config").path, target: nil, cls: nil)
+        a.sync()
+
+        try b.putHome(".ssh/config", "Host b-own")
+        // For ~/.aws/config, .old and .old 2 are taken, .old 2 by a link to nowhere.
+        try b.putHome(".aws/config", "[b-own]")
+        try b.putHome(".aws/config.old", "[b-older]")
+        try FileManager.default.createSymbolicLink(atPath: b.home(".aws/config.old 2").path, withDestinationPath: "nowhere")
+        b.sync()
+        b.engine.reconcile()
+        XCTAssertEqual(b.engine.found(b.home(".ssh/config"), "synced/ssh/config"), .file, "nothing moves before B agrees")
+
+        guard case .done(let said) = try follow(b) else { return XCTFail("agreeing is the choice") }
+        XCTAssertTrue(said.contains("~/.ssh/config.old"), said)
+        XCTAssertTrue(said.contains("~/.aws/config.old 3"), said)
+        XCTAssertEqual(b.engine.found(b.home(".ssh/config"), "synced/ssh/config"), .ourLink)
+        XCTAssertEqual(try b.text("synced/ssh/config"), "Host shrug", "Shrug's file is untouched")
+        XCTAssertEqual(try String(contentsOf: b.home(".ssh/config.old"), encoding: .utf8), "Host b-own")
+
+        XCTAssertEqual(b.engine.found(b.home(".aws/config"), "synced/aws/config"), .ourLink)
+        XCTAssertEqual(try String(contentsOf: b.home(".aws/config.old"), encoding: .utf8), "[b-older]")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: b.home(".aws/config.old 2").path), "nowhere")
+        XCTAssertEqual(try String(contentsOf: b.home(".aws/config.old 3"), encoding: .utf8), "[b-own]")
+        XCTAssertEqual(b.engine.status().links.map(\.state), ["ok", "ok"])
+    }
+
+    /// `shrug add` of a file Shrug already has, where this Mac has its own: this Mac's moves to .old.
+    func testAddingWhatShrugHasMovesThisMacsFileToOld() throws {
+        let (a, b) = try twoMacsFollowing()
+        try a.putHome(".kube/config", "A's kubeconfig")
+        _ = try a.engine.add(path: a.home(".kube/config").path, target: nil, cls: nil)
+        a.sync()
+        try b.putHome(".kube/config", "B's kubeconfig")
+        b.sync()
+
+        guard case .done(let said) = try b.engine.add(path: b.home(".kube/config").path, target: nil, cls: nil)
+        else { return XCTFail("adding is the choice") }
+        XCTAssertTrue(said.contains("~/.kube/config.old"), said)
+        XCTAssertEqual(b.engine.found(b.home(".kube/config"), "synced/kube/config"), .ourLink)
+        XCTAssertEqual(try b.text("synced/kube/config"), "A's kubeconfig")
+        XCTAssertEqual(try String(contentsOf: b.home(".kube/config.old"), encoding: .utf8), "B's kubeconfig")
+    }
+
+    /// Agreed to before its file arrived: the move happens once the file is here, and is told.
+    func testAMoveInTheBackgroundIsTold() throws {
+        let (a, b) = try twoMacsFollowing()
+        pushLink(from: a, Link(path: "~/.kube/config", target: "synced/kube/config"))
+        try b.putHome(".kube/config", "B's kubeconfig")
+        b.sync()
+        try follow(b)
+        XCTAssertEqual(b.engine.found(b.home(".kube/config"), "synced/kube/config"), .file, "waits for Shrug's file")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: b.home(".kube/config.old").path))
+
+        try a.mkdirs("synced/kube")
+        try a.write("synced/kube/config", Data("the real one".utf8))
+        a.sync()
+        b.sync()
+        b.engine.reconcile()
+        XCTAssertEqual(b.engine.found(b.home(".kube/config"), "synced/kube/config"), .ourLink)
+        XCTAssertEqual(try String(contentsOf: b.home(".kube/config.old"), encoding: .utf8), "B's kubeconfig")
+        XCTAssertTrue(b.engine.status().notices.contains { $0.contains("~/.kube/config.old") }, "\(b.engine.status().notices)")
     }
 }

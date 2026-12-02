@@ -1,0 +1,129 @@
+import XCTest
+@testable import ShrugCore
+
+/// What `shrug status` and `shrug links` print.
+final class StatusTextTests: XCTestCase {
+    let home = "/Users/someone"
+    let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+    let ok = LinkInfo(path: "~/.kube/config", target: "synced/kube/config", state: "ok", kind: .ok)
+    let onItsWay = LinkInfo(path: "~/.netrc", target: "synced/netrc", state: "waiting for its file to arrive",
+                            kind: .handling)
+    let needsYou = LinkInfo(path: "~/.npmrc", target: "synced/npmrc",
+                            state: "added on another Mac: 'shrug use work' to place it", kind: .needsYou)
+    let removed = LinkInfo(path: "~/.aws/config", target: "synced/aws/config",
+                           state: "removed on this Mac: 'shrug use work' to place it again", kind: .yourChoice)
+
+    func unlocked(_ links: [LinkInfo]) -> StatusInfo {
+        var s = StatusInfo(setUp: true, unlocked: true, touchID: true, mounted: true, mount: home + "/Shrug",
+                           device: "laptop", macs: ["laptop", "desktop"], profile: "work", storage: "gcs shrug-test",
+                           online: true, lastSync: now.addingTimeInterval(-120), links: links)
+        s.disk = DiskInfo(path: home + "/ShrugDisk")
+        s.disk?.open = true
+        s.disk?.used = 1_200_000_000
+        s.disk?.free = 80_000_000_000
+        return s
+    }
+
+    func linkLines(_ s: StatusInfo) -> [String] {
+        Array(s.text(home: home, now: now).drop { !$0.hasPrefix("Links:") }.prefix { !$0.hasPrefix("Last:") })
+    }
+
+    func testStatusWithOneLinkOfEachKindListsOnlyTheOneThatNeedsYou() {
+        XCTAssertEqual(unlocked([ok, onItsWay, needsYou, removed]).text(home: home, now: now), [
+            "Shrug:     unlocked  [Touch ID on]",
+            "Folder:    ~/Shrug",
+            "Mac:       laptop  (all Macs: laptop, desktop)",
+            "Profile:   work",
+            "Storage:   gcs shrug-test: up to date (checked 2 min ago)",
+            "Disk:      ~/ShrugDisk: 1.2 GB used, 80 GB free on this Mac",
+            "Links:     1 working, 1 needs you, 1 on its way, 1 removed on this Mac:",
+            "  ~/.npmrc: added on another Mac: 'shrug use work' to place it",
+        ])
+    }
+
+    func testLinksThatDontNeedYouAreCountedButNotListed() {
+        XCTAssertEqual(linkLines(unlocked([ok, removed])), ["Links:     1 working, 1 removed on this Mac"])
+        XCTAssertEqual(linkLines(unlocked([ok, ok, onItsWay])), ["Links:     2 working, 1 on its way"])
+        XCTAssertEqual(linkLines(unlocked([ok])), ["Links:     1 working"])
+        XCTAssertEqual(linkLines(unlocked([])), ["Links:     none yet (shrug add <path>)"])
+    }
+
+    func testStatusListsTenLinksThatNeedYouAndCountsTheRest() {
+        let lines = linkLines(unlocked(Array(repeating: needsYou, count: 12)))
+        XCTAssertEqual(lines.first, "Links:     0 working, 12 need you:")
+        XCTAssertEqual(lines.count, 12)
+        XCTAssertEqual(lines.last, "  and 2 more ('shrug links' lists them all)")
+    }
+
+    func testStatusShowsTheRestAsBefore() {
+        var s = unlocked([ok])
+        s.problem = "1 file couldn't sync. synced/big.iso: too big"
+        s.trusted = ["home", "office"]
+        s.trustedHere = "home"
+        s.held = "home"
+        s.notices = ["moved     ~/.gitconfig to ~/.gitconfig.old"]
+        s.lastEvent = "unlocked with Touch ID"
+        s.mounted = false
+        s.disk?.open = false
+        let lines = s.text(home: home, now: now)
+        XCTAssertEqual(lines.first, "Shrug:     unlocked (screen locked: staying unlocked on home)  [Touch ID on]")
+        XCTAssertEqual(Array(lines.dropFirst(4)), [
+            "Storage:   gcs shrug-test: problem: 1 file couldn't sync. synced/big.iso: too big",
+            "Disk:      ~/ShrugDisk: closed",
+            "Trusted:   home (this network), office",
+            "Links:     1 working",
+            "Notices:   (read them, then 'shrug notices clear')",
+            "  moved     ~/.gitconfig to ~/.gitconfig.old",
+            "Last:      unlocked with Touch ID",
+        ])
+        XCTAssertEqual(lines[1], "Folder:    ~/Shrug  (NOT mounted)")
+    }
+
+    func testStatusWhileLockedNamesNoLink() {
+        var s = StatusInfo(setUp: true, unlocked: false, touchID: false, mounted: true, mount: home + "/Shrug")
+        s.disk = DiskInfo(path: home + "/ShrugDisk")
+        s.disk?.problem = "STILL OPEN: it couldn't be ejected, and Shrug keeps trying"
+        XCTAssertEqual(s.text(home: home, now: now), [
+            "Shrug:     locked",
+            "Folder:    ~/Shrug",
+            "Disk:      ~/ShrugDisk: STILL OPEN: it couldn't be ejected, and Shrug keeps trying",
+            "Unlock to see more.",
+        ])
+    }
+
+    func testStatusSaysWhetherShrugOpensAtLoginWhenThatIsKnown() {
+        var s = unlocked([ok])
+        s.trusted = ["home"]
+        s.opensAtLogin = true
+        XCTAssertEqual(s.text(home: home, now: now).drop { !$0.hasPrefix("Trusted:") }.prefix(3), [
+            "Trusted:   home",
+            "Login:     Shrug opens at login",
+            "Links:     1 working",
+        ])
+        s.opensAtLogin = false
+        XCTAssertTrue(s.text(home: home, now: now).contains("Login:     Shrug doesn't open at login"))
+        s.opensAtLogin = nil
+        XCTAssertFalse(s.text(home: home, now: now).contains { $0.hasPrefix("Login:") }, "outside the installed app")
+    }
+
+    func testStatusWhileLockedStillSaysWhetherShrugOpensAtLogin() {
+        var s = StatusInfo(setUp: true, unlocked: false, touchID: false, mounted: true, mount: home + "/Shrug")
+        s.opensAtLogin = false
+        XCTAssertEqual(s.text(home: home, now: now), [
+            "Shrug:     locked",
+            "Folder:    ~/Shrug",
+            "Login:     Shrug doesn't open at login",
+            "Unlock to see more.",
+        ])
+    }
+
+    func testShrugLinksMarksOnlyWhatNeedsYouWithBangs() {
+        XCTAssertEqual([ok, onItsWay, needsYou, removed].map(\.listed), [
+            "ok  ~/.kube/config -> synced/kube/config",
+            "..  ~/.netrc -> synced/netrc: waiting for its file to arrive",
+            "!!  ~/.npmrc -> synced/npmrc: added on another Mac: 'shrug use work' to place it",
+            "--  ~/.aws/config -> synced/aws/config: removed on this Mac: 'shrug use work' to place it again",
+        ])
+    }
+}

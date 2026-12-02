@@ -411,4 +411,121 @@ final class SparseDiskTests: XCTestCase {
         XCTAssertGreaterThan(UInt64(s.f_blocks) * UInt64(s.f_bsize), 15 << 30, "as large as this Mac's disk, not the minimum")
         try disk.eject()
     }
+
+    /// The mark Time Machine skips an item by, the one that stays with it when it moves.
+    static let excluded = "com.apple.metadata:com_apple_backup_excludeItem"
+
+    static func isExcluded(_ url: URL) -> Bool {
+        getxattr(url.path, excluded, nil, 0, 0, 0) >= 0
+    }
+
+    func testTheImageIsKeptOutOfTimeMachine() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("shrug-disk-\(UUID().uuidString)")
+        let paths = ShrugPaths(state: root.appendingPathComponent(".shrug"), mount: root.appendingPathComponent("Shrug"),
+                               home: root, socket: "")
+        try FileManager.default.createDirectory(at: paths.state, withIntermediateDirectories: true)
+        var said: [String] = []
+        let disk = SparseDisk(paths: paths) { said.append($0) }
+        defer {
+            try? disk.eject()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        // An image made before it was kept out, as hdiutil leaves it: marked by its next attach.
+        // (Made by hand rather than by taking the mark off one `create` made: macOS writes the
+        // mark a second time a moment after it's set, which would put it back.)
+        let made = try Mounter.run("/usr/bin/hdiutil", ["create", "-type", "SPARSEBUNDLE", "-fs", "APFS", "-size", "64m",
+                                                        "-encryption", "AES-256", "-stdinpass", paths.diskImage.path],
+                                   input: Data("the right key".utf8) + [0])
+        XCTAssertEqual(made.code, 0, made.output)
+        XCTAssertFalse(SparseDiskTests.isExcluded(paths.diskImage))
+        try disk.attach(key: "the right key")
+        XCTAssertTrue(disk.isAttached)
+        XCTAssertTrue(SparseDiskTests.isExcluded(paths.diskImage), "marked when it's attached")
+        try disk.eject()
+
+        // A new one: marked when it's made.
+        try FileManager.default.removeItem(at: paths.diskImage)
+        try disk.create(key: "the right key")
+        XCTAssertTrue(SparseDiskTests.isExcluded(paths.diskImage), "marked when it's made")
+        XCTAssertEqual(said, [])
+    }
+
+    /// The mark can't be set: said in the log, without naming the file, instead of thrown.
+    func testAMarkThatCantBeSetIsLoggedWithoutTheFileName() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("shrug-disk-\(UUID().uuidString)")
+        let paths = ShrugPaths(state: root.appendingPathComponent(".shrug"), mount: root.appendingPathComponent("Shrug"),
+                               home: root, socket: "")
+        var said: [String] = []
+        let disk = SparseDisk(paths: paths) { said.append($0) }
+        disk.keepOutOfBackups() // no image there
+        XCTAssertEqual(said.count, 1)
+        XCTAssertTrue(said.first?.contains("Time Machine") == true)
+        XCTAssertFalse(said.first?.contains("sparsebundle") == true)
+        XCTAssertFalse(said.first?.contains(root.path) == true)
+    }
+}
+
+/// The helper that ejects the disk if Shrug dies, started as Shrug starts it (on the disk's
+/// queue) and sent away from wherever a lock or a stop runs: the main queue, another thread.
+final class DiskWatchTests: XCTestCase {
+    /// A helper that doesn't go when told to.
+    static let stubborn = "trap '' INT TERM HUP\nIFS= read -r word\nsleep 30"
+
+    /// Started on a worker thread of a queue like the disk's, never on the test's own.
+    private func started(_ script: String = SparseDisk.watchdogScript) throws -> DiskWatch {
+        let queue = DispatchQueue(label: "shrug.disk.test")
+        let done = DispatchSemaphore(value: 0)
+        var made: Result<DiskWatch, Error>?
+        queue.async {
+            made = Result { try DiskWatch(script: script, arguments: ["shrug-disk-watch", "/nonexistent/shrug-test-disk"]) }
+            done.signal()
+        }
+        done.wait()
+        return try XCTUnwrap(made).get()
+    }
+
+    private func isGone(_ watch: DiskWatch) -> Bool {
+        !watch.helper.isRunning && kill(watch.helper.processIdentifier, 0) == -1 && errno == ESRCH
+    }
+
+    /// Sends it away on `queue` and waits for that, failing rather than hanging if it doesn't return.
+    private func dismissed(_ watch: DiskWatch, on queue: DispatchQueue, grace: TimeInterval = 5) -> Bool? {
+        let returned = expectation(description: "dismiss returned")
+        var result: Bool?
+        queue.async {
+            result = watch.dismiss(grace: grace)
+            returned.fulfill()
+        }
+        wait(for: [returned], timeout: grace + 5)
+        return result
+    }
+
+    /// As in a stop: from a block on the main queue (where the signal handler runs).
+    func testSentAwayFromTheMainQueueItGoes() throws {
+        for round in 1...20 {
+            let watch = try started()
+            XCTAssertEqual(dismissed(watch, on: .main), true, "round \(round)")
+            XCTAssertTrue(isGone(watch), "round \(round)")
+        }
+    }
+
+    /// From a thread other than the one that started it. Waiting for it with `waitUntilExit`
+    /// there never returned in about one try in twenty, the helper already gone.
+    func testSentAwayFromAnotherThreadItGoes() throws {
+        for round in 1...40 {
+            let watch = try started()
+            XCTAssertEqual(dismissed(watch, on: .global()), true, "round \(round)")
+            XCTAssertTrue(isGone(watch), "round \(round)")
+        }
+    }
+
+    /// One that stays is ended after the grace, and whoever was waiting carries on.
+    func testAHelperThatStaysIsEndedAndTheWaitCarriesOn() throws {
+        let watch = try started(DiskWatchTests.stubborn)
+        let start = Date()
+        XCTAssertEqual(dismissed(watch, on: .main, grace: 0.5), false)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertTrue(isGone(watch), "nothing is left behind")
+    }
 }
