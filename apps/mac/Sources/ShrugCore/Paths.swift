@@ -46,6 +46,9 @@ public struct ShrugPaths: Sendable {
     /// The second copy of keyring.json, the same bytes, written right after (see TwoCopies).
     public var keyringCopy: URL { state.appendingPathComponent("keyring.copy.json") }
     public var touchIDFile: URL { state.appendingPathComponent("touchid.json") }
+    /// The key that names each group's Touch ID copy (touchid.<tag>.json), sealed by the
+    /// security chip when there is one, so the files' names don't give the groups' away.
+    public var touchIDTagsFile: URL { state.appendingPathComponent("touchid-tags.json") }
     /// Settings, credentials, profile and links: encrypted with the local key.
     public var stateFile: URL { state.appendingPathComponent("state.enc") }
     /// The second copy of the settings, the same bytes, written right after (see TwoCopies).

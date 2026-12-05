@@ -45,18 +45,23 @@ recommendation. The user is a developer; keep the report brief.
 
 - **Move to Shrug:** small files programs read from a fixed path in the home folder
   (Shrug doesn't link anything outside it, or in `~/Library/LaunchAgents`). `shrug add <path>`
-  moves the file into `~/Shrug/synced/` and links it; by default it keeps the path's
-  shape (`~/.kube/config` -> `synced/kube/config`). Suggest a clearer place when it
-  helps (`synced/work/kubeconfig`). The link joins this Mac's profile, so every Mac
-  following the same profile gets it.
+  moves the file into `~/Shrug/default/synced/` and links it; by default it keeps the
+  path's shape (`~/.kube/config` -> `default/synced/kube/config`). Suggest a clearer
+  place when it helps (`synced/work/kubeconfig`). The link joins this Mac's profile, so
+  every Mac following the same profile gets it.
+- **Groups:** `default` opens whenever Shrug unlocks. Secrets that are rarely needed, or
+  worth a fingerprint of their own (production credentials, signing keys), fit a group
+  that stays locked until it's used. `shrug group` lists the groups; suggest
+  `shrug add <path> --group <name>` for those, and `shrug group create <name>` first if
+  the user has no fitting group (it asks for the Shrug password).
 - **Tokens in shell files:** move the exports into their own file (for example
   `~/.config/secrets.zsh`), `source` it from the shell file, and put that file in
   Shrug.
 - **Tokens in notes:** suggest the password manager, or a separate file in Shrug.
-- **Private documents:** drop them into `~/Shrug` instead of linking:
-  `~/Shrug/synced/` to have them on every Mac, `~/Shrug/remote/` for large or rarely
-  used files (kept in the bucket, streamed when opened), `~/Shrug/local/` for this
-  Mac only.
+- **Private documents:** drop them into a group's folder instead of linking:
+  `~/Shrug/default/synced/` to have them on every Mac, `~/Shrug/default/remote/` for
+  large or rarely used files (kept in the bucket, streamed when opened),
+  `~/Shrug/default/local/` for this Mac only.
 - **Leave alone, and say why:** passwords and logins (password manager), public
   keys, caches, sockets, whole tool folders that are rewritten constantly
   (`~/.gnupg`, `~/.docker`), Shrug's own files in `~/.shrug`, and anything a
@@ -71,6 +76,7 @@ kind, and where it would go in `~/Shrug`. Then the commands, for example:
 ```
 shrug add ~/.ssh/id_ed25519
 shrug add ~/.kube/config synced/work/kubeconfig
+shrug add ~/.aws/credentials --group prod
 ```
 
 Shrug uploads by itself while unlocked; there's nothing to push.

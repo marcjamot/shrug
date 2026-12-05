@@ -3,11 +3,14 @@ public enum ShrugCommand: Equatable, Sendable {
     /// Print the help: asked for, or no command given (which is an error).
     case help(asked: Bool)
     case status
-    case unlock(password: Bool)
-    case lock
+    /// `group`: that group, and Shrug with it; nil is Shrug alone, which opens the default group.
+    case unlock(password: Bool, group: String? = nil)
+    /// `group`: only that group; nil locks everything.
+    case lock(group: String? = nil)
     case setup(Setup)
-    /// `folder` is "local" or "remote" when one was picked.
-    case add(path: String, target: String?, folder: String?)
+    /// `folder` is "local" or "remote" when one was picked; `group` the group when one was.
+    case add(path: String, target: String?, folder: String?, group: String? = nil)
+    case group(Group)
     case remove(path: String)
     case links
     case use(profile: String?)
@@ -18,6 +21,13 @@ public enum ShrugCommand: Equatable, Sendable {
     /// Say whether Shrug opens at login, or turn that on or off.
     case login(on: Bool?)
     case quit
+
+    /// What `shrug group` does.
+    public enum Group: Equatable, Sendable {
+        case list
+        case create(String)
+        case delete(String)
+    }
 
     /// setup's options. What isn't given is asked for, or has a default.
     public struct Setup: Equatable, Sendable {
@@ -50,11 +60,12 @@ public enum Arguments {
 
     static let takes: [String: Takes] = [
         "status": Takes(),
-        "unlock": Takes(options: ["--password": false]),
-        "lock": Takes(),
+        "unlock": Takes(options: ["--password": false], words: ["group"]),
+        "lock": Takes(words: ["group"]),
+        "group": Takes(words: ["list|create|delete", "name"]),
         "setup": Takes(options: Dictionary(uniqueKeysWithValues: ["--storage", "--bucket", "--path", "--region",
                                                                   "--device", "--profile"].map { ($0, true) })),
-        "add": Takes(options: ["--local": false, "--remote": false], words: ["path", "where"], required: 1),
+        "add": Takes(options: ["--local": false, "--remote": false, "--group": true], words: ["path", "where"], required: 1),
         "remove": Takes(words: ["path"], required: 1),
         "links": Takes(),
         "use": Takes(words: ["profile"]),
@@ -77,18 +88,26 @@ public enum Arguments {
                                        name) and --region <region> (gcs, if Google asks for one)
             """),
         ("unlock", """
-              unlock [--password]      Unlock (Touch ID, or the Shrug password). The first unlock after
-                                       the Mac restarts takes the Shrug password. --password skips Touch ID
+              unlock [<group>]         Unlock (Touch ID, or the Shrug password). The first unlock after
+                                       the Mac restarts takes the Shrug password. --password skips Touch ID.
+                                       Unlocking opens the default group; with <group>, that group too
             """),
         ("lock", """
-              lock                     Lock now
+              lock [<group>]           Lock now: everything, or only <group>
+            """),
+        ("group", """
+              group                    List the groups and whether each is unlocked. A group is a folder
+                                       at the top of ~/Shrug with a lock of its own; default opens with
+                                       Shrug, any other when you need it (a fingerprint)
+              group create <name>      Make a group, on every Mac (asks for the Shrug password)
+              group delete <name>      Delete a group that has no files left in it
             """),
         ("add", """
               add <path> [<where>]     Make <path> (in your home folder) come from Shrug. A file already
                                        there moves into Shrug, or to <path>.old if Shrug already has that
                                        file; a missing one is created empty. <where> is the place in
-                                       ~/Shrug (default synced/<path>); --local or --remote picks another
-                                       folder
+                                       ~/Shrug (default default/synced/<path>); --local or --remote picks
+                                       another folder, --group <name> another group
             """),
         ("remove", """
               remove <path>            Take that link off this Mac only. The file stays in ~/Shrug; delete
@@ -172,15 +191,25 @@ public enum Arguments {
         let first = words.first
         switch name {
         case "status": return .success(.status)
-        case "unlock": return .success(.unlock(password: given["--password"] != nil))
-        case "lock": return .success(.lock)
+        case "unlock": return .success(.unlock(password: given["--password"] != nil, group: first))
+        case "lock": return .success(.lock(group: first))
+        case "group":
+            switch (first, words.count > 1 ? words[1] : nil) {
+            case (nil, _), ("list", nil): return .success(.group(.list))
+            case ("create", let name?): return .success(.group(.create(name)))
+            case ("delete", let name?): return .success(.group(.delete(name)))
+            case ("create", nil), ("delete", nil): return .failure(ArgumentError("group \(first ?? "") needs a name"))
+            case ("list", _): return .failure(ArgumentError("group list takes no name"))
+            default: return .failure(ArgumentError("group takes list, create or delete, not '\(first ?? "")'"))
+            }
         case "setup":
             return .success(.setup(.init(storage: given["--storage"], bucket: given["--bucket"], path: given["--path"],
                                          region: given["--region"], device: given["--device"],
                                          profile: given["--profile"])))
         case "add":
             let folder = given["--local"] != nil ? "local" : given["--remote"] != nil ? "remote" : nil
-            return .success(.add(path: words[0], target: words.count > 1 ? words[1] : nil, folder: folder))
+            return .success(.add(path: words[0], target: words.count > 1 ? words[1] : nil, folder: folder,
+                                 group: given["--group"]))
         case "remove": return .success(.remove(path: words[0]))
         case "links": return .success(.links)
         case "use": return .success(.use(profile: first))

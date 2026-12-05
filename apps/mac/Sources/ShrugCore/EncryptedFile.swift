@@ -120,6 +120,21 @@ public final class EncryptedFile {
         fileID?.hex == expected && encryptedSize == EncFormat.encryptedSize(plainSize: expectedSize)
     }
 
+    /// The same for content whose key isn't here (a locked group's), at `url` after `base`
+    /// bytes. Nothing is decrypted: this says the content carries that file id and is that
+    /// long, not that its chunks are intact.
+    public static func matches(url: URL, base: Int64, fileID expected: String?, size expectedSize: Int64) -> Bool {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? h.close() }
+        guard let end = try? h.seekToEnd(), Int64(end) >= base,
+              Int64(end) - base == EncFormat.encryptedSize(plainSize: expectedSize) else { return false }
+        // No content yet: there is no header, and no file id.
+        if Int64(end) == base { return expected == nil }
+        guard (try? h.seek(toOffset: UInt64(base))) != nil,
+              let header = try? h.read(upToCount: EncFormat.headerSize) else { return false }
+        return EncFormat.fileID(fromHeader: header)?.hex == expected
+    }
+
     /// Decrypts every chunk, so damage shows up now rather than when a program reads it.
     public func verify() throws {
         for index in 0..<chunkCount { _ = try readChunk(index) }

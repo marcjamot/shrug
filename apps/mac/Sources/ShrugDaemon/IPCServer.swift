@@ -85,7 +85,7 @@ extension Engine {
             switch o {
             case .done(let m): return ok(m)
             case .confirm(let links):
-                return IPCResponse(ok: false, message: links.map { "\($0.path) -> \($0.target)" }.joined(separator: "\n"),
+                return IPCResponse(ok: false, message: links.map { "\($0.path) -> \(GroupPath.shown($0.target))" }.joined(separator: "\n"),
                                    code: "confirm-links", list: links.map(\.path))
             }
         }
@@ -95,12 +95,29 @@ extension Engine {
             case "status":
                 return IPCResponse(ok: true, message: "", status: status())
             case "unlock":
+                if let group = a["group"], group != GroupPath.defaultName {
+                    try unlockGroup(group, password: a["password"])
+                    disk.settle()
+                    return ok("Unlocked \(group)")
+                }
                 try unlock(password: a["password"])
                 disk.settle() // so ~/ShrugDisk is there when the command returns
                 return ok("Unlocked")
             case "lock":
+                if let group = a["group"] {
+                    guard group != GroupPath.defaultName else {
+                        throw ShrugError("The default group locks with Shrug: 'shrug lock' locks everything")
+                    }
+                    return ok(try lockGroup(group))
+                }
                 lockNow("locked from the command line")
                 return ok("Locked")
+            case "group":
+                switch a["do"] {
+                case "create": return ok(try createGroup(a["name"] ?? "", password: a["password"]))
+                case "delete": return ok(try deleteGroup(a["name"] ?? ""))
+                default: return ok(try groupList())
+                }
             case "probe":
                 let (config, creds) = try Engine.storageArgs(a)
                 return IPCResponse(ok: true, message: "", code: try probe(config, creds) ? "has-vault" : "empty")
@@ -114,7 +131,7 @@ extension Engine {
                 return outcome(try use(a["name"], approve: Engine.approvals(a)))
             case "add":
                 let cls = a["class"].flatMap(FileClass.init(rawValue:))
-                return outcome(try add(path: a["path"] ?? "", target: a["target"], cls: cls))
+                return outcome(try add(path: a["path"] ?? "", target: a["target"], cls: cls, group: a["group"]))
             case "remove":
                 return ok(try remove(path: a["path"] ?? ""))
             case "links":
@@ -144,7 +161,7 @@ extension Engine {
         } catch let e as PasswordNeeded {
             // Touch ID can't unlock for this (or isn't set up): the command line asks for the
             // Shrug password, unlocks with it and tries again.
-            return IPCResponse(ok: false, message: e.description, code: "password-needed")
+            return IPCResponse(ok: false, message: e.description, code: "password-needed", list: e.group.map { [$0] })
         } catch {
             return IPCResponse(ok: false, message: "\(error)")
         }
@@ -191,6 +208,7 @@ extension Engine {
         info.trustedHere = trustedNetwork(among: trusted)?.name
         info.held = heldOpenBy
         info.disk = disk.status(unlocked: true)
+        info.groups = groupInfos()
         lock.lock()
         info.lastEvent = lastEventText
         lock.unlock()

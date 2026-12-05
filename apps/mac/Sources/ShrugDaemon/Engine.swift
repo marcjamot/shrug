@@ -38,6 +38,18 @@ struct LocalState: Codable {
     /// Networks where this Mac stays unlocked when the screen locks (`shrug trust`). Never
     /// uploaded: each Mac decides for itself. Nil in state saved before this existed.
     var trusted: [TrustedNetwork]?
+    /// The groups in the vault besides the default one, as the bucket last had them. Nil in
+    /// state saved before there were groups.
+    var groups: [KnownGroup]?
+}
+
+/// A group this Mac knows: its record, and the bucket version that came from.
+struct KnownGroup: Codable, Equatable {
+    var record: GroupRecord
+    var version: String
+    /// Set when the group was deleted on another Mac while this one still had files in it:
+    /// the bucket version of the record that says so. The group stays here until they're moved out.
+    var deletedVersion: String?
 }
 
 /// A network you trust on this Mac, known by its router.
@@ -57,8 +69,10 @@ struct Session {
 }
 
 /// Unlocking needs the Shrug password: Touch ID can't unlock now (no copy of the keys it may
-/// use, or you chose the password).
+/// use, or you chose the password). `group`: it's that group the password has to unlock.
 public struct PasswordNeeded: Error, CustomStringConvertible {
+    public var group: String?
+    public init(group: String? = nil) { self.group = group }
     public var description: String { "Password needed" }
 }
 
@@ -83,6 +97,11 @@ struct LockedMeanwhile: Error, CustomStringConvertible {
 /// ~/ShrugDisk follows the lock: attached on unlock, ejected on lock (see WorkDisk). Since it
 /// can't ask to unlock when a program needs it, Shrug asks once when you're back at the screen
 /// if you left with files on it (see `lockNow`).
+///
+/// Unlocking opens the default group only. Every other group stays locked, its names visible
+/// and its contents not, until a program needs a file in it and you agree (a fingerprint), or
+/// you unlock it yourself. A group locks whenever Shrug does, and stays unlocked wherever
+/// Shrug does (see Groups.swift).
 public final class Engine {
     public let paths: ShrugPaths
     let clock: Clock
@@ -99,6 +118,8 @@ public final class Engine {
     /// never open the files at once. Taken after `promptLock`, before `lock`; locking never waits for it.
     let openLock = NSLock()
     let reconcileLock = NSLock()
+    /// Guards `tagKey`, and making it.
+    let tagLock = NSLock()
 
     private var _unlocked = false
     private var _keys: VaultKeys?
@@ -126,6 +147,8 @@ public final class Engine {
     private var reopen = Reopen.no
     /// Notices from while Shrug was locked, told once it unlocks (see `notifyWhenUnlocked`).
     private var untold: [String] = []
+    /// Names each group's Touch ID copy (see `groupTag`). Not a key to anything.
+    var tagKey: SymmetricKey?
     var mounted = false
 
     var fs: VaultFS!
@@ -143,10 +166,11 @@ public final class Engine {
 
     /// Asks for the Shrug password when a program needs ~/Shrug and Touch ID can't unlock
     /// (you chose the password, no fingerprint in reach, no copy of the keys Touch ID may
-    /// use). Gets what the program is doing; calls `done` once the question is closed, after
-    /// unlocking if it was answered. The menu bar app shows a dialog; without it, access is
-    /// refused quietly. Not asked while you're away from the screen (see `unlockForAccess`).
-    public var askPassword: ((_ why: String, _ done: @escaping () -> Void) -> Void)?
+    /// use). Gets what the program is doing, and the group it needs if that isn't the default
+    /// one (`unlockGroup` then takes the password); calls `done` once the question is closed,
+    /// after unlocking if it was answered. The menu bar app shows a dialog; without it, access
+    /// is refused quietly. Not asked while you're away from the screen (see `unlockForAccess`).
+    public var askPassword: ((_ why: String, _ group: String?, _ done: @escaping () -> Void) -> Void)?
 
     /// Stops the app, as a signal does, when `shrug quit` asks: called on the socket's thread once
     /// the answer is sent.
@@ -349,6 +373,21 @@ public final class Engine {
         return globalEpoch
     }
 
+    /// Makes the kernel drop the contents it kept, on the next open: a group locked.
+    func dropCachedContents() {
+        lock.lock()
+        globalEpoch += 1
+        lock.unlock()
+    }
+
+    /// Shrug's own keys while unlocked: a group's Touch ID copy carries them too (see `enroll`).
+    func ownKeys() -> (master: SymmetricKey, local: SymmetricKey)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _unlocked, let keys = _keys, let local = _localKey else { return nil }
+        return (keys.master, local)
+    }
+
     func session() -> Session? {
         lock.lock()
         defer { lock.unlock() }
@@ -403,11 +442,14 @@ public final class Engine {
             return
         }
         let received = currentGeneration
-        let (master, local) = try openKeys(password: password)
+        let cache = KEKCache()
+        let (master, local) = try openKeys(password: password, cache: cache)
         if !touchID.isEnrolled {
             do { try touchID.enroll(secret: master.rawData + local.rawData) } catch { log("Touch ID enroll: \(error)") }
         }
         try opened(master, local, received: received)
+        // The password is here now: every group gets the copy a fingerprint opens. None unlocks.
+        enrollGroups(password: password, cache: cache)
     }
 
     /// Taken when an unlock is received (see `opened`).
@@ -462,7 +504,8 @@ public final class Engine {
         }
         try Migrations.upgradeLocal(paths, keys: vault, localKey: local, log: log)
         var state = try Engine.readState(paths, key: local)
-        let store = try Store(paths: paths, keys: vault, localKey: local, clock: clock, macName: state.deviceName)
+        let store = try Store(paths: paths, keys: vault, localKey: local, clock: clock, macName: state.deviceName,
+                              groups: Set((state.groups ?? []).map(\.record.name)))
         let lostLinks = store.repair.mayHaveLost ? Engine.afterRepair(&state, store) : 0
         // Saved before the repaired index: a crash between the two repeats the repair, which
         // finds the same, and never leaves a repaired index with links that could still go.
@@ -541,8 +584,7 @@ public final class Engine {
     }
 
     /// This Mac's vault and local keys, opened with the Shrug password.
-    func openKeys(password: String) throws -> (master: SymmetricKey, local: SymmetricKey) {
-        let cache = KEKCache()
+    func openKeys(password: String, cache: KEKCache = KEKCache()) throws -> (master: SymmetricKey, local: SymmetricKey) {
         let keys = try readKeys(password: password, cache: cache)
         return (try keys.vault.open(password: password, cache: cache), try keys.local.open(password: password, cache: cache))
     }
@@ -758,14 +800,22 @@ public final class Engine {
     /// waiting when you're back. The first access once the screen is yours again asks.
     /// The NFS request doesn't say which program sent it, so the prompt can't either:
     /// "Shrug is trying to unlock because a program is <doing> <path>."
-    func unlockForAccess(_ doing: String, _ path: String) -> Bool {
-        if isUnlocked { return true }
-        guard !refusing, touchID.isEnrolled || askPassword != nil else { return false }
+    ///
+    /// With `group`, the same for a group that is locked while a program needs a file in it.
+    /// One prompt unlocks the group, and Shrug with it if that is locked too: the group's
+    /// Touch ID copy holds both. Where no fingerprint can open the group (no copy yet: it came
+    /// from another Mac since the last password unlock), the menu bar app asks for the Shrug
+    /// password. "Shrug is trying to unlock <group> because a program is <doing> <path>."
+    func unlockForAccess(_ doing: String, _ path: String, group: String? = nil) -> Bool {
+        func isOpen() -> Bool { group.map(isGroupOpen) ?? isUnlocked }
+        func canFinger() -> Bool { group.map { groupTouch($0)?.isEnrolled == true } ?? touchID.isEnrolled }
+        if isOpen() { return true }
+        guard !refusing, canFinger() || askPassword != nil else { return false }
         let why = "a program is \(doing) \(Engine.shown(path))"
         if awayFromScreen(why) { return false }
         promptLock.lock()
         defer { promptLock.unlock() }
-        if isUnlocked { return true }
+        if isOpen() { return true }
         // Waited behind a prompt that was just cancelled: don't ask again right away.
         if refusing { return false }
         // Or the screen locked meanwhile.
@@ -773,16 +823,24 @@ public final class Engine {
         // The program gives up after about 30 seconds, whichever way it's asked.
         let deadline = Date().addingTimeInterval(accessPromptTimeout)
         do {
-            guard touchID.isEnrolled else { throw PasswordNeeded() }
-            try unlockWithTouchID(reason: "unlock because \(why)", timeout: accessPromptTimeout)
+            guard canFinger() else { throw PasswordNeeded() }
+            if let group {
+                try unlockGroupWithTouchID(group, reason: "unlock \(group) because \(why)", timeout: accessPromptTimeout)
+            } else {
+                try unlockWithTouchID(reason: "unlock because \(why)", timeout: accessPromptTimeout)
+            }
             return true
         } catch is PasswordNeeded {
-            if passwordUnlock(why, until: deadline) { return true }
+            if passwordUnlock(why, group: group, until: deadline) { return true }
         } catch {}
         lock.lock()
         deniedUntil = clock.now().addingTimeInterval(denyCooldown)
         lock.unlock()
-        event("Stayed locked: \(why)", log: "stayed locked")
+        if let group {
+            event("\(group) stayed locked: \(why)", log: "a group stayed locked")
+        } else {
+            event("Stayed locked: \(why)", log: "stayed locked")
+        }
         return false
     }
 
@@ -803,12 +861,12 @@ public final class Engine {
 
     /// Asks for the Shrug password (see `askPassword`) and waits for the answer, but not past
     /// `deadline`. An answer that comes later still unlocks, for the program's next try.
-    private func passwordUnlock(_ why: String, until deadline: Date) -> Bool {
+    private func passwordUnlock(_ why: String, group: String? = nil, until deadline: Date) -> Bool {
         guard let ask = askPassword else { return false }
         let closed = DispatchSemaphore(value: 0)
-        ask(why) { closed.signal() }
+        ask(why, group) { closed.signal() }
         _ = closed.wait(timeout: .now() + max(1, deadline.timeIntervalSinceNow))
-        return isUnlocked
+        return group.map(isGroupOpen) ?? isUnlocked
     }
 
     /// A path as it may appear in a system prompt. Names come from whatever program asked, so
@@ -863,7 +921,7 @@ public final class Engine {
             return answer
         }
         lock.unlock()
-        let mountPath = (ShrugPaths.realpath(paths.mount.path) ?? paths.mount.path) + "/" + path
+        let mountPath = (ShrugPaths.realpath(paths.mount.path) ?? paths.mount.path) + "/" + GroupPath.shown(path)
         let name = ProcessFinder.holder(of: mountPath) ?? ""
         let previewer = ["Finder", "QuickLook", "com.apple.quicklook", "quicklookd", "mds", "mdworker", "Thumbnail",
                          "iconservices"].contains { name.hasPrefix($0) }

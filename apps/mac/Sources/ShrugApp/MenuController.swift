@@ -22,10 +22,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         engine.onChange = { [weak self] in self?.refreshIcon() }
         // A program needs ~/Shrug and Touch ID can't unlock: ask for the Shrug password.
-        engine.askPassword = { [weak self] why, done in
+        engine.askPassword = { [weak self] why, group, done in
             DispatchQueue.main.async {
                 guard let self else { return done() }
-                self.askPassword(why: why, done: done)
+                self.askPassword(why: why, group: group, done: done)
             }
         }
         refreshIcon()
@@ -85,7 +85,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let chosen = action(short, #selector(readNotice(_:)))
                 chosen.representedObject = full
                 menu.addItem(chosen)
-            case .action(let title, let what): menu.addItem(action(title, selector(what)))
+            case .action(let title, let what):
+                let chosen = action(title, selector(what))
+                switch what {
+                case .unlockGroup(let name), .lockGroup(let name): chosen.representedObject = name
+                default: break
+                }
+                menu.addItem(chosen)
             }
         }
         menu.addItem(.separator())
@@ -119,6 +125,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .stopTrusting: #selector(untrustNetwork)
         case .openFolder: #selector(openFolder)
         case .openDisk: #selector(openDisk)
+        case .unlockGroup: #selector(unlockGroup(_:))
+        case .lockGroup: #selector(lockGroup(_:))
         }
     }
 
@@ -154,16 +162,36 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// The Shrug password dialog. `why` says what a program was doing when it asked; `done` runs
-    /// once the dialog is closed (after unlocking, if a password was given).
-    func askPassword(why: String? = nil, done: (() -> Void)? = nil) {
+    /// A group chosen in the menu while locked: a fingerprint, or the Shrug password where no
+    /// fingerprint can unlock it yet.
+    @objc func unlockGroup(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        background {
+            do {
+                try self.engine.unlockGroup(name, password: nil)
+            } catch is PasswordNeeded {
+                DispatchQueue.main.async { self.askPassword(group: name) }
+            }
+        }
+    }
+
+    @objc func lockGroup(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        background { _ = try self.engine.lockGroup(name) }
+    }
+
+    /// The Shrug password dialog. `why` says what a program was doing when it asked; `group` is
+    /// the group to unlock, when it isn't only Shrug; `done` runs once the dialog is closed
+    /// (after unlocking, if a password was given).
+    func askPassword(why: String? = nil, group: String? = nil, done: (() -> Void)? = nil) {
         guard !askingPassword else { done?(); return }
         askingPassword = true
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Unlock Shrug"
-        alert.informativeText = why.map { "Shrug is locked and \($0).\n\nEnter your Shrug password to unlock." }
-            ?? "Enter your Shrug password."
+        let what = group ?? "Shrug"
+        alert.messageText = "Unlock \(what)"
+        alert.informativeText = why.map { "\(what) is locked and \($0).\n\nEnter your Shrug password to unlock." }
+            ?? (group.map { "Enter your Shrug password to unlock \($0)." } ?? "Enter your Shrug password.")
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         alert.accessoryView = field
         alert.addButton(withTitle: "Unlock")
@@ -173,7 +201,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         askingPassword = false
         guard answered else { done?(); return }
         let password = field.stringValue
-        background({ try self.engine.unlock(password: password) }, then: done)
+        background({
+            if let group {
+                try self.engine.unlockGroup(group, password: password)
+            } else {
+                try self.engine.unlock(password: password)
+            }
+        }, then: done)
     }
 
     @objc func lockNow() {

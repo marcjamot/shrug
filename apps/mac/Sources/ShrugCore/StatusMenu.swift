@@ -3,6 +3,8 @@
 public struct StatusMenu: Equatable, Sendable {
     public enum Action: Equatable, Sendable {
         case lock, unlock, unlockWithPassword, trustNetwork, stopTrusting, openFolder, openDisk
+        /// Unlock or lock the group of that name.
+        case unlockGroup(String), lockGroup(String)
     }
 
     public enum Line: Equatable, Sendable {
@@ -48,6 +50,16 @@ public struct StatusMenu: Equatable, Sendable {
             if let line = StatusMenu.storageLine(s) { lines.append(.info(line)) }
             if let p = s.profile { lines.append(.info("Profile: \(p)")) }
             if let here = s.trustedHere { lines.append(.info("Trusted network: \(here)")) }
+            // Each group with its state; clicking one unlocks or locks it.
+            if let groups = s.groups, !groups.isEmpty {
+                if lines.last != .separator { lines.append(.separator) }
+                lines.append(.info("Groups:"))
+                for g in groups {
+                    lines.append(g.unlocked
+                        ? .action("  \(g.name): unlocked (click to lock)", .lockGroup(g.name))
+                        : .action("  \(g.name): locked (click to unlock)", .unlockGroup(g.name)))
+                }
+            }
             if !s.notices.isEmpty {
                 if lines.last != .separator { lines.append(.separator) }
                 lines.append(.info("Notices:"))

@@ -157,7 +157,7 @@ final class RobustnessTests: ShrugTestCase {
         XCTAssertEqual(a.engine.status().online, true)
         XCTAssertEqual(a.engine.status().lastSync, synced, "a pass that left a file behind isn't a sync")
         let problem = try XCTUnwrap(a.engine.status().problem)
-        XCTAssertTrue(problem.hasPrefix("1 file couldn't sync. synced/a-first: couldn't upload"), problem)
+        XCTAssertTrue(problem.hasPrefix("1 file couldn't sync. default/synced/a-first: couldn't upload"), problem)
         let log = try String(contentsOf: a.paths.logFile, encoding: .utf8)
         XCTAssertTrue(log.contains("1 file couldn't sync: couldn't upload"), log)
         XCTAssertFalse(log.contains("a-first"), "the log never names files")
@@ -212,7 +212,7 @@ final class RobustnessTests: ShrugTestCase {
         XCTAssertEqual(try b.text("synced/zz-after"), "goes up in the same pass")
         XCTAssertEqual(a.engine.status().waiting, 1)
         let problem = try XCTUnwrap(a.engine.status().problem)
-        XCTAssertTrue(problem.hasPrefix("1 file couldn't sync. synced/token: couldn't upload (this Mac's copy can't be read"),
+        XCTAssertTrue(problem.hasPrefix("1 file couldn't sync. default/synced/token: couldn't upload (this Mac's copy can't be read"),
                       problem)
     }
 

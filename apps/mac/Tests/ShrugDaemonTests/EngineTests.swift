@@ -7,10 +7,19 @@ import ShrugNFS
 final class EngineTests: ShrugTestCase {
     func testTopLevelIsFixed() throws {
         let (a, _) = try twoMacs()
-        XCTAssertEqual(try a.names(""), [VaultFS.neverIndex, "local", "synced", "remote"])
+        XCTAssertEqual(try a.names(""), [VaultFS.neverIndex, "default"], "the groups, of which there is one")
+        XCTAssertEqual(try a.names("default"), ["local", "synced", "remote"])
         guard case .failure(.acces) = a.fs.create(a.fs.rootID, "stray.txt", mode: nil, exclusive: true, a.ctx) else {
-            return XCTFail("nothing can be created next to the three folders")
+            return XCTFail("nothing can be created next to the groups")
         }
+        let group = try a.lookup("default")
+        guard case .failure(.acces) = a.fs.create(group, "stray.txt", mode: nil, exclusive: true, a.ctx),
+              case .failure(.acces) = a.fs.mkdir(group, "stray", mode: nil, a.ctx),
+              case .failure(.acces) = a.fs.rename(group, "synced", group, "other", a.ctx) else {
+            return XCTFail("nothing can be created next to the three folders, and they stay as they are")
+        }
+        // What was at the top before there were groups isn't there any more.
+        guard case .failure(.noent) = a.fs.lookup(a.fs.rootID, "synced") else { return XCTFail() }
     }
 
     func testLockedHidesNamesAndContents() throws {
@@ -190,7 +199,7 @@ final class EngineTests: ShrugTestCase {
             return XCTFail()
         }
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: a.home(".ssh/id_test").path),
-                       a.paths.mount.appendingPathComponent("synced/ssh/id_test").path)
+                       a.paths.mount.appendingPathComponent("default/synced/ssh/id_test").path)
         XCTAssertEqual(try a.text("synced/ssh/id_test"), "PRIVATE KEY")
         // A link to a file that doesn't exist yet creates it empty.
         let env = a.home("project/.env")
@@ -304,7 +313,7 @@ final class EngineTests: ShrugTestCase {
         try checkRemovedOnThisMacOnly { a, cfg in
             let said = try a.engine.remove(path: cfg.path)
             XCTAssertEqual(said, "Removed the link at ~/.kube/config on this Mac only; your other Macs keep it. "
-                           + "The file stays in ~/Shrug/synced/kube/config: delete it there to remove the link on every Mac.")
+                           + "The file stays in ~/Shrug/default/synced/kube/config: delete it there to remove the link on every Mac.")
         }
     }
 
@@ -388,7 +397,7 @@ final class EngineTests: ShrugTestCase {
     }
 
     private func target(_ m: Mac, _ path: String) -> String? {
-        m.engine.status().links.first { $0.path == path }?.target
+        m.engine.stateCopy()?.links.first { $0.path == path }?.target
     }
 
     /// A linked file moved into local/ on one Mac: its link follows there, and on the other Mac

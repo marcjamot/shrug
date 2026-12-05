@@ -50,9 +50,8 @@ final class ArgumentsTests: XCTestCase {
 
     func testCommandsThatTakeNothing() {
         accepts("status", .status)
-        accepts("lock", .lock)
         accepts("links", .links)
-        refuses("lock now", "too many words for lock: 'now'")
+        refuses("links now", "too many words for links: 'now'")
         refuses("status --all", "status has no option --all")
         refuses("links -v", "links has no option -v")
     }
@@ -62,7 +61,28 @@ final class ArgumentsTests: XCTestCase {
         accepts("unlock --password", .unlock(password: true))
         refuses("unlock --pasword", "unlock has no option --pasword")
         refuses("unlock --password --password", "--password is given twice")
-        refuses("unlock now", "too many words for unlock: 'now'")
+        accepts("unlock prod", .unlock(password: false, group: "prod"))
+        accepts("unlock --password prod", .unlock(password: true, group: "prod"))
+        refuses("unlock prod now", "too many words for unlock: 'now'")
+    }
+
+    func testLockTakesAGroupOrNothing() {
+        accepts("lock", .lock())
+        accepts("lock prod", .lock(group: "prod"))
+        refuses("lock prod now", "too many words for lock: 'now'")
+        refuses("lock --all", "lock has no option --all")
+    }
+
+    func testGroup() {
+        accepts("group", .group(.list))
+        accepts("group list", .group(.list))
+        accepts("group create prod", .group(.create("prod")))
+        accepts("group delete prod", .group(.delete("prod")))
+        refuses("group create", "group create needs a name")
+        refuses("group delete", "group delete needs a name")
+        refuses("group list prod", "group list takes no name")
+        refuses("group rename prod", "group takes list, create or delete, not 'rename'")
+        refuses("group create a b", "too many words for group: 'b'")
     }
 
     func testSetupTakesItsSixOptionsAnywhere() {
@@ -92,6 +112,12 @@ final class ArgumentsTests: XCTestCase {
         accepts("add ~/.npmrc synced/npm/rc", .add(path: "~/.npmrc", target: "synced/npm/rc", folder: nil))
         accepts("add --local ~/.zsh_history", .add(path: "~/.zsh_history", target: nil, folder: "local"))
         accepts("add ~/big.iso --remote", .add(path: "~/big.iso", target: nil, folder: "remote"))
+        accepts("add ~/.kube/config --group prod", .add(path: "~/.kube/config", target: nil, folder: nil, group: "prod"))
+        accepts("add --group prod --local ~/.kube/config",
+                .add(path: "~/.kube/config", target: nil, folder: "local", group: "prod"))
+        accepts("add ~/.kube/config prod/synced/kube/config",
+                .add(path: "~/.kube/config", target: "prod/synced/kube/config", folder: nil))
+        refuses("add ~/.kube/config --group", "--group needs a value")
         refuses("add", "add needs a path")
         refuses("add --local", "add needs a path")
         refuses("add --lcoal ~/.npmrc", "add has no option --lcoal")

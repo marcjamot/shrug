@@ -4,10 +4,18 @@ import Foundation
 import ShrugCore
 import ShrugNFS
 
-/// The virtual folder mounted at ~/Shrug. The top level is always exactly local/,
-/// synced/ and remote/; nothing else can be created there. While Shrug is locked the
-/// three folders look empty, and opening anything inside asks Touch ID to unlock.
-/// Nothing decrypted is ever written to disk.
+/// The virtual folder mounted at ~/Shrug. The top level holds the groups: default/, and one
+/// folder for every other group, which only `shrug group` makes or deletes. Each group holds
+/// exactly local/, synced/ and remote/; nothing else can be created there. While Shrug is
+/// locked only default/ is listed, the three folders look empty, and opening anything inside
+/// asks Touch ID to unlock. Nothing decrypted is ever written to disk.
+///
+/// While Shrug is unlocked and a group is locked, the group's folders list their files, with
+/// sizes and times, and that is all: reading a file, or changing anything in the group, asks
+/// to unlock the group first.
+///
+/// Paths here are as the store keeps them (see GroupPath): the default group's start with one
+/// of the three folders, and "default" itself stands for that group's own folder.
 final class VaultFS: NFSFileSystem {
     unowned let engine: Engine
     private let lock = NSLock()
@@ -28,7 +36,8 @@ final class VaultFS: NFSFileSystem {
     var reserve: UInt64 = 1 << 29
 
     static let neverIndex = ".metadata_never_index"
-    static let fixed: [String: UInt64] = ["": 1, "local": 2, "synced": 3, "remote": 4, neverIndex: 5]
+    static let fixed: [String: UInt64] = ["": 1, "local": 2, "synced": 3, "remote": 4, neverIndex: 5,
+                                          GroupPath.defaultName: 6]
 
     init(engine: Engine) {
         self.engine = engine
@@ -101,7 +110,35 @@ final class VaultFS: NFSFileSystem {
         }
     }
 
-    private static func join(_ dir: String, _ name: String) -> String { dir.isEmpty ? name : dir + "/" + name }
+    /// A name in a folder. The default group's three folders have no group in front of them.
+    private static func join(_ dir: String, _ name: String) -> String {
+        dir.isEmpty || dir == GroupPath.defaultName ? name : dir + "/" + name
+    }
+
+    /// The folder a path is in.
+    private static func parent(_ path: String) -> String {
+        FileClass(rawValue: path) != nil ? GroupPath.defaultName : Store.parent(path)
+    }
+
+    /// A group's own folder: "default", or any other single name at the top.
+    static func isGroupFolder(_ path: String) -> Bool {
+        !path.isEmpty && path != neverIndex && !path.contains("/") && FileClass(rawValue: path) == nil
+    }
+
+    /// A folder that is always there and can't be changed: the top, a group's, and its three.
+    private static func isFixedFolder(_ path: String) -> Bool {
+        path.isEmpty || isGroupFolder(path) || GroupPath.isFolder(path)
+    }
+
+    /// What is always there and isn't a file of yours: those folders, and the marker at the top.
+    private static func isFixed(_ path: String) -> Bool { path == neverIndex || isFixedFolder(path) }
+
+    /// Whether the group a fixed folder belongs to is there: always while locked, when only
+    /// unlocking could tell.
+    private func groupExists(_ path: String) -> Bool {
+        guard let group = GroupPath.group(of: path), let store = engine.store else { return true }
+        return store.hasGroup(group)
+    }
 
     /// Names the system looks up on its own (Finder, Spotlight, AppleDouble files): never worth a prompt.
     static func quiet(_ name: String) -> Bool {
@@ -133,7 +170,11 @@ final class VaultFS: NFSFileSystem {
             return .success(NFSAttr(type: .regular, mode: 0o400, nlink: 1, uid: uid, gid: gid, size: 0, used: 0,
                                     fileid: id, atime: t, mtime: t, ctime: t))
         }
-        if FileClass(rawValue: path) != nil {
+        if VaultFS.isGroupFolder(path) {
+            return groupExists(path) ? .success(dirAttr(id, mode: 0o500)) : .failure(.stale)
+        }
+        if GroupPath.isFolder(path) {
+            guard groupExists(path) else { return .failure(.stale) }
             return .success(dirAttr(id, mode: 0o700, mtime: engine.store?.folderTime(path)))
         }
         guard let store = engine.store else { return .failure(.stale) }
@@ -148,38 +189,71 @@ final class VaultFS: NFSFileSystem {
 
     func parent(_ id: UInt64) -> UInt64 {
         guard let p = path(id), !p.isEmpty else { return rootID }
-        return self.id(for: Store.parent(p))
+        return self.id(for: VaultFS.parent(p))
     }
 
+    /// `path` as it shows in ~/Shrug, for prompts.
+    private func shown(_ path: String) -> String { shownMount + "/" + GroupPath.shown(path) }
+
     /// The store, unlocking first (with a Touch ID prompt) if needed. `doing` finishes
-    /// "a program is …", like "opening".
+    /// "a program is …", like "opening". For a path in a group that a fingerprint can unlock,
+    /// that one prompt unlocks Shrug and the group together.
     private func openStore(_ doing: String, _ path: String) -> Store? {
         if let s = engine.store { return s }
-        guard engine.unlockForAccess(doing, shownMount + "/" + path) else { return nil }
+        let group = GroupPath.group(of: path).flatMap { engine.groupTouch($0)?.isEnrolled == true ? $0 : nil }
+        guard engine.unlockForAccess(doing, shown(path), group: group) else { return nil }
         return engine.store
+    }
+
+    /// Whether `path`'s content may be read, or anything about it changed: at once in the
+    /// default group and in a group that is unlocked; in a locked group, after asking to
+    /// unlock it.
+    private func unlocked(_ store: Store, _ doing: String, _ path: String) -> Bool {
+        guard let group = GroupPath.group(of: path), !store.isOpen(group) else { return true }
+        return engine.unlockForAccess(doing, shown(path), group: group)
     }
 
     func lookup(_ dir: UInt64, _ name: String) -> Result<UInt64, NFSStat> {
         guard let dirPath = path(dir) else { return .failure(.stale) }
-        if dirPath.isEmpty {
-            guard !name.isEmpty, let id = VaultFS.fixed[name] else { return .failure(.noent) }
-            return .success(id)
-        }
+        if dirPath.isEmpty { return lookupGroup(name) }
         if dirPath == VaultFS.neverIndex { return .failure(.notdir) }
         let child = VaultFS.join(dirPath, name)
+        if VaultFS.isGroupFolder(dirPath) {
+            guard FileClass(rawValue: name) != nil, groupExists(dirPath) else { return .failure(.noent) }
+            return .success(id(for: child))
+        }
         if engine.store == nil && VaultFS.quiet(name) { return .failure(.noent) }
         guard let store = openStore("opening", child) else { return .failure(.acces) }
         return store.exists(child) ? .success(id(for: child)) : .failure(.noent)
     }
 
+    /// A name at the top of ~/Shrug: default, or another group.
+    private func lookupGroup(_ name: String) -> Result<UInt64, NFSStat> {
+        if name == VaultFS.neverIndex || name == GroupPath.defaultName, let id = VaultFS.fixed[name] { return .success(id) }
+        guard GroupPath.isValidName(name) else { return .failure(.noent) }
+        if let store = engine.store { return store.hasGroup(name) ? .success(id(for: name)) : .failure(.noent) }
+        // Locked. A group with a Touch ID copy on this Mac is known by that, without a prompt:
+        // the prompt comes for what is inside it, and unlocks Shrug and the group together.
+        if engine.groupTouch(name)?.isEnrolled == true { return .success(id(for: name)) }
+        // Any other name: only unlocking can tell whether it is a group.
+        guard let store = openStore("opening", name) else { return .failure(.acces) }
+        return store.hasGroup(name) ? .success(id(for: name)) : .failure(.noent)
+    }
+
     func readdir(_ dir: UInt64) -> Result<[NFSDirEntry], NFSStat> {
         guard let dirPath = path(dir) else { return .failure(.stale) }
         if dirPath.isEmpty {
-            return .success([NFSDirEntry(name: VaultFS.neverIndex, id: 5), NFSDirEntry(name: "local", id: 2),
-                             NFSDirEntry(name: "synced", id: 3), NFSDirEntry(name: "remote", id: 4)])
+            // The other groups' names are only known while Shrug is unlocked.
+            let groups = (engine.store?.groupNames ?? []).sorted()
+            return .success([NFSDirEntry(name: VaultFS.neverIndex, id: 5), NFSDirEntry(name: GroupPath.defaultName, id: 6)]
+                + groups.map { NFSDirEntry(name: $0, id: id(for: $0)) })
+        }
+        if VaultFS.isGroupFolder(dirPath) {
+            guard groupExists(dirPath) else { return .failure(.stale) }
+            return .success(GroupPath.folders.map { NFSDirEntry(name: $0, id: id(for: VaultFS.join(dirPath, $0))) })
         }
         guard let store = engine.store else {
-            return FileClass(rawValue: dirPath) != nil ? .success([]) : .failure(.stale)
+            return GroupPath.isFolder(dirPath) ? .success([]) : .failure(.stale)
         }
         guard store.isDirectory(dirPath) else { return .failure(.notdir) }
         return .success(store.children(dirPath).map { NFSDirEntry(name: $0, id: id(for: VaultFS.join(dirPath, $0))) })
@@ -189,7 +263,7 @@ final class VaultFS: NFSFileSystem {
 
     private func file(_ id: UInt64, _ action: String) -> Result<(Store, String, Entry), NFSStat> {
         guard let path = path(id) else { return .failure(.stale) }
-        if VaultFS.fixed[path] != nil { return .failure(.isdir) }
+        if VaultFS.isFixed(path) { return .failure(.isdir) }
         guard let store = openStore(action, path) else { return .failure(.acces) }
         guard let e = store.entry(path) else { return .failure(.stale) }
         guard e.kind == .file else { return .failure(.isdir) }
@@ -204,6 +278,12 @@ final class VaultFS: NFSFileSystem {
         case .success(let t): target = t
         }
         let (store, path, e) = target
+        if !store.isOpen(GroupPath.group(of: path)) {
+            // In a locked group. Previews and indexing never ask to unlock it: browsing its
+            // folders would raise a prompt for every file passed.
+            if engine.isPreviewer(reading: path) { return .failure(.acces) }
+            guard unlocked(store, "reading", path) else { return .failure(.acces) }
+        }
         if Store.fileClass(path) == .remote && !e.cached {
             // Previews and indexing would quietly download everything you browse past.
             if engine.isPreviewer(reading: path) { return .failure(.acces) }
@@ -216,6 +296,8 @@ final class VaultFS: NFSFileSystem {
             let f = try store.open(path, writable: false)
             let data = try f.read(offset: Int64(offset), count: Int(count))
             return .success((data, Int64(offset) + Int64(data.count) >= f.size))
+        } catch is GroupLocked {
+            return .failure(.acces) // its group locked meanwhile
         } catch {
             engine.log("read failed: \(error)")
             return .failure(.io)
@@ -248,6 +330,7 @@ final class VaultFS: NFSFileSystem {
         case .success(let t): target = t
         }
         let (store, path, _) = target
+        guard unlocked(store, "changing", path) else { return .failure(.acces) }
         if let failure = ensureLocal(store, path) { return .failure(failure) }
         let l = store.fileLock(path)
         l.lock()
@@ -262,6 +345,8 @@ final class VaultFS: NFSFileSystem {
             store.didWrite(path, size: f.size)
             engine.localChange()
             return .success(())
+        } catch is GroupLocked {
+            return .failure(.acces)
         } catch {
             engine.log("write failed: \(error)")
             return .failure(.io)
@@ -271,7 +356,7 @@ final class VaultFS: NFSFileSystem {
     /// A program asked for what it wrote to be on the disk (fsync, or closing the file).
     func commit(_ id: UInt64, _ ctx: NFSContext) -> Result<Void, NFSStat> {
         guard let path = path(id) else { return .failure(.stale) }
-        if VaultFS.fixed[path] != nil { return .success(()) }
+        if VaultFS.isFixed(path) { return .success(()) }
         // Locking saved everything, and never asks to unlock for this.
         guard let store = engine.store else { return .failure(.stale) }
         do {
@@ -285,12 +370,14 @@ final class VaultFS: NFSFileSystem {
 
     // MARK: - Structure
 
-    /// A folder inside one of the three, ready for changes.
+    /// A folder inside one of a group's three, ready for changes: in a locked group, only
+    /// once it's unlocked.
     private func folder(_ dir: UInt64) -> Result<(Store, String), NFSStat> {
         guard let dirPath = path(dir) else { return .failure(.stale) }
-        if dirPath.isEmpty || dirPath == VaultFS.neverIndex { return .failure(.acces) }
+        if dirPath.isEmpty || dirPath == VaultFS.neverIndex || VaultFS.isGroupFolder(dirPath) { return .failure(.acces) }
         guard let store = openStore("saving in", dirPath) else { return .failure(.acces) }
         guard store.isDirectory(dirPath) else { return .failure(.notdir) }
+        guard unlocked(store, "saving in", dirPath) else { return .failure(.acces) }
         return .success((store, dirPath))
     }
 
@@ -370,8 +457,9 @@ final class VaultFS: NFSFileSystem {
             return .failure(store.isDirectory(to) ? .isdir : .notdir)
         }
         guard store.canRename(from, to) else { return .failure(.xdev) }
-        // Into or out of local/, each file is sealed again beside its old copy until the move is done.
-        if (Store.fileClass(from) == .local) != (Store.fileClass(to) == .local) {
+        // Into or out of local/, or to another group, each file is sealed again beside its old
+        // copy until the move is done.
+        if Store.sealing(from) != Store.sealing(to) {
             let bytes = store.tree(from).filter { $0.1.kind == .file && !$0.1.unsaved }.reduce(Int64(0)) {
                 $0 + ObjectFormat.contentOffset + EncFormat.encryptedSize(plainSize: $1.1.size)
             }
@@ -386,6 +474,8 @@ final class VaultFS: NFSFileSystem {
         }
         do {
             try store.rename(from, to)
+        } catch is GroupLocked {
+            return .failure(.acces)
         } catch {
             engine.log("rename failed: \(error)")
             return .failure(.io)
@@ -398,9 +488,12 @@ final class VaultFS: NFSFileSystem {
 
     func setattr(_ id: UInt64, _ attrs: NFSSetAttrs, _ ctx: NFSContext) -> Result<Void, NFSStat> {
         guard let path = path(id) else { return .failure(.stale) }
-        if VaultFS.fixed[path] != nil { return attrs.size == nil && attrs.mode == nil ? .success(()) : .failure(.acces) }
+        if VaultFS.isFixed(path) {
+            return attrs.size == nil && attrs.mode == nil ? .success(()) : .failure(.acces)
+        }
         guard let store = openStore("changing", path) else { return .failure(.acces) }
         guard store.exists(path) else { return .failure(.stale) }
+        guard unlocked(store, "changing", path) else { return .failure(.acces) }
         if let size = attrs.size {
             guard store.entry(path)?.kind == .file else { return .failure(.isdir) }
             if let failure = ensureLocal(store, path) { return .failure(failure) }
@@ -416,6 +509,8 @@ final class VaultFS: NFSFileSystem {
                     store.didWrite(path, size: f.size)
                     engine.localChange()
                 }
+            } catch is GroupLocked {
+                return .failure(.acces)
             } catch {
                 engine.log("truncate failed: \(error)")
                 return .failure(.io)

@@ -98,7 +98,7 @@ public struct Keyring: Codable, Equatable, Sendable {
 
     /// A keyring from the bucket is checked before any work is done for it: an odd one could
     /// otherwise crash the derivation or keep it busy for hours.
-    func validate() throws {
+    public func validate() throws {
         guard kdf == "pbkdf2-sha256" else { throw ShrugError("Unknown key derivation '\(kdf)'") }
         guard (1...ShrugCrypto.maxIterations).contains(iterations) else {
             throw ShrugError("The keyring asks for \(iterations) iterations, which Shrug never makes: it's damaged")

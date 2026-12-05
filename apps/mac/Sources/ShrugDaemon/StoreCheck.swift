@@ -38,6 +38,13 @@ import ShrugCore
 /// Renames happen during the check; the store then writes the index whole, and only then
 /// removes what the check found left over (`Store.settle`). A crash before the index is
 /// written leaves renamed content unknown again, and the next check places it again, once.
+///
+/// Groups: names are compared for every group's entries alike, but content can only be opened
+/// with keys that are here, and at unlock those are the default group's. So while this Mac
+/// knows other groups, content the index never knew that those keys don't open is left where
+/// it is (`unopened`): it may be a locked group's. When a group unlocks, what its keys open
+/// comes back in that group the same way (`place`, from `Store.openGroup`), under
+/// <group>/synced/recovered and <group>/local/recovered when its name is lost.
 struct StoreCheck {
     let paths: ShrugPaths
     let keys: VaultKeys
@@ -63,6 +70,9 @@ struct StoreCheck {
         var localFolder: String?
         /// Files to remove once the index is saved.
         var leftovers: [URL] = []
+        /// Content the index doesn't know that didn't open, kept for a group to look at.
+        var unopened: [URL] = []
+        var unopenedLocal: [URL] = []
 
         /// Whether any entry changed, so the index must be written whole.
         var changed: Bool { corrected + restored + recoveredSynced + recoveredLocal > 0 }
@@ -103,8 +113,12 @@ struct StoreCheck {
                 ? "This Mac's list of files in \(mount) was damaged or missing, so Shrug rebuilt it from what is on this Mac."
                 : "This Mac's list of files in \(mount) didn't match the files kept here, so Shrug repaired it."]
             var folders: [String] = []
-            if recoveredLocal > 0, let localFolder { folders.append("\(Report.count(recoveredLocal, "file")) in \(mount)/\(localFolder)") }
-            if recoveredSynced > 0, let syncedFolder { folders.append("\(Report.count(recoveredSynced, "file")) in \(mount)/\(syncedFolder)") }
+            if recoveredLocal > 0, let localFolder {
+                folders.append("\(Report.count(recoveredLocal, "file")) in \(mount)/\(GroupPath.shown(localFolder))")
+            }
+            if recoveredSynced > 0, let syncedFolder {
+                folders.append("\(Report.count(recoveredSynced, "file")) in \(mount)/\(GroupPath.shown(syncedFolder))")
+            }
             if !folders.isEmpty {
                 says.append("Files whose names couldn't be found again are kept under made-up names: "
                             + folders.joined(separator: ", and ") + ".")
@@ -124,8 +138,9 @@ struct StoreCheck {
         }
     }
 
-    /// Checks `entries`, as `loaded` read them, and corrects them.
-    func run(_ entries: inout [String: Entry], _ loaded: LoadedIndex) -> Report {
+    /// Checks `entries`, as `loaded` read them, and corrects them. With `keepUnopened` (this
+    /// Mac knows other groups), content that doesn't open is kept for them instead of removed.
+    func run(_ entries: inout [String: Entry], _ loaded: LoadedIndex, keepUnopened: Bool = false) -> Report {
         var report = Report(read: loaded.read, problem: loaded.problem, skipped: loaded.skipped)
         var expected: Set<String> = []
         var expectedLocal: Set<String> = []
@@ -206,15 +221,29 @@ struct StoreCheck {
         }
 
         guard !opening.isEmpty || !openingLocal.isEmpty else { return report }
-        var place = Placing(entries: entries)
+        var placing = Placing(entries: entries)
+        place(opening, openingLocal, &placing, &report, shared: keys.master, local: localKey, group: nil,
+              keepUnopened: keepUnopened)
+        entries = placing.entries
+        return report
+    }
+
+    /// Gives content the index doesn't know a path among `place`'s entries, if `shared` opens
+    /// it (content in store/objects) or `local` does (content in store/local): the keys of
+    /// `group`, nil being the default group. Content that doesn't open is a leftover to
+    /// remove, or with `keepUnopened` is listed in the report and left where it is.
+    func place(_ opening: [URL], _ openingLocal: [URL], _ place: inout Placing, _ report: inout Report,
+               shared: SymmetricKey, local: SymmetricKey, group: String?, keepUnopened: Bool) {
+        let inGroup = group.map { $0 + "/" } ?? ""
         for url in opening.sorted(by: { $0.path < $1.path }) {
-            guard let size = StoreCheck.contentSize(url, key: keys.master, base: ObjectFormat.contentOffset) else {
-                report.leftovers.append(url)
+            guard let size = StoreCheck.contentSize(url, key: shared, base: ObjectFormat.contentOffset) else {
+                if keepUnopened { report.unopened.append(url) } else { report.leftovers.append(url) }
                 continue
             }
             let name = url.lastPathComponent
             if let h = try? ObjectFormat.readHeader(of: url, keys: keys, objectKey: "f/" + name), h.kind == .file,
-               let cls = Store.fileClass(h.path), cls != .local, keys.objectKey(h.path) == "f/" + name, place.isFree(h.path) {
+               let cls = Store.fileClass(h.path), cls != .local, GroupPath.group(of: h.path) == group,
+               keys.objectKey(h.path) == "f/" + name, place.isFree(h.path) {
                 var e = Entry(kind: .file, at: h.editedAt)
                 e.mtime = h.mtime
                 e.mode = h.mode
@@ -226,7 +255,7 @@ struct StoreCheck {
                 report.restored += 1
                 continue
             }
-            let folder = report.syncedFolder ?? place.folder("synced/recovered/\(StoreCheck.safe(macName)) \(day)")
+            let folder = report.syncedFolder ?? place.folder("\(inGroup)synced/recovered/\(StoreCheck.safe(macName)) \(day)")
             report.syncedFolder = folder
             var path: String
             repeat {
@@ -243,11 +272,11 @@ struct StoreCheck {
             report.recoveredSynced += 1
         }
         for url in openingLocal.sorted(by: { $0.path < $1.path }) {
-            guard let size = StoreCheck.contentSize(url, key: localKey, base: 0) else {
-                report.leftovers.append(url)
+            guard let size = StoreCheck.contentSize(url, key: local, base: 0) else {
+                if keepUnopened { report.unopenedLocal.append(url) } else { report.leftovers.append(url) }
                 continue
             }
-            let folder = report.localFolder ?? place.folder("local/recovered/\(day)")
+            let folder = report.localFolder ?? place.folder("\(inGroup)local/recovered/\(day)")
             report.localFolder = folder
             // From its own name, so a check that runs again names it the same.
             let base = folder + "/" + url.lastPathComponent.prefix(8)
@@ -264,12 +293,10 @@ struct StoreCheck {
             place.add(path, e)
             report.recoveredLocal += 1
         }
-        entries = place.entries
-        return report
     }
 
     /// The entries, while content is given paths among them.
-    private struct Placing {
+    struct Placing {
         var entries: [String: Entry]
         /// Every folder that exists because of what's in it.
         var folders: Set<String> = []
@@ -283,7 +310,8 @@ struct StoreCheck {
         /// with no file above it.
         func isFree(_ path: String) -> Bool {
             let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-            guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+            guard Store.fileClass(path) != nil, !GroupPath.isFolder(path),
+                  parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
                   entries[path] == nil, !folders.contains(path) else { return false }
             return !hasFile(above: path)
         }

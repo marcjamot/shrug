@@ -12,6 +12,9 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
     private var reasons: [String] = []
     private var answer: () throws -> Void = {}
     private var hold: DispatchSemaphore?
+    /// The copies kept beside this one, by tag (the groups'), and the copy this one is of.
+    private var copies: [String: FakeTouchID] = [:]
+    private weak var main: FakeTouchID?
 
     /// What every prompt from now on does: return normally (a fingerprint) or throw.
     func answering(_ body: @escaping () throws -> Void) {
@@ -27,10 +30,19 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Every prompt so far, the groups' copies' among them, in order.
     var prompts: [String] {
         lock.lock()
         defer { lock.unlock() }
         return reasons
+    }
+
+    /// How many groups have a copy a fingerprint may open now.
+    var enrolledCopies: Int {
+        lock.lock()
+        let all = Array(copies.values)
+        lock.unlock()
+        return all.filter(\.isEnrolled).count
     }
 
     var isEnrolled: Bool {
@@ -39,11 +51,13 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         return secret != nil && !earlierStart
     }
 
-    /// The Mac restarts: the copy stays, made in an earlier start.
+    /// The Mac restarts: the copy stays, made in an earlier start. So do the groups'.
     func restartMac() {
         lock.lock()
         earlierStart = true
+        let all = Array(copies.values)
         lock.unlock()
+        for copy in all { copy.restartMac() }
     }
 
     func enroll(secret: Data) throws {
@@ -54,10 +68,19 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
     }
 
     func unlock(reason: String, timeout: TimeInterval) throws -> Data {
+        // A group's copy is the same sensor: the test's answer is given there, and its prompt counted there.
+        if let main { return try main.prompt(reason, for: self) }
+        return try prompt(reason, for: self)
+    }
+
+    private func prompt(_ reason: String, for copy: FakeTouchID) throws -> Data {
         lock.lock()
         reasons.append(reason)
-        let (answer, hold, secret) = (self.answer, self.hold, self.secret)
+        let (answer, hold) = (self.answer, self.hold)
         lock.unlock()
+        copy.lock.lock()
+        let secret = copy.secret
+        copy.lock.unlock()
         _ = hold?.wait(timeout: .now() + 5)
         try answer()
         guard let secret else { throw TouchIDError.invalidated }
@@ -69,6 +92,22 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
     func remove() {
         lock.lock()
         secret = nil
+        lock.unlock()
+    }
+
+    func copy(_ tag: String) -> TouchIDKeyStore {
+        lock.lock()
+        defer { lock.unlock() }
+        if let copy = copies[tag] { return copy }
+        let copy = FakeTouchID()
+        copy.main = self
+        copies[tag] = copy
+        return copy
+    }
+
+    func removeCopies(except tags: Set<String>) {
+        lock.lock()
+        copies = copies.filter { tags.contains($0.key) }
         lock.unlock()
     }
 }
@@ -163,7 +202,7 @@ final class TouchIDTests: ShrugTestCase {
         let (a, touch) = try lockedMac()
         touch.answering { throw TouchIDError.usePassword("no fingerprint in reach") }
         var asked: [String] = []
-        a.engine.askPassword = { [password] why, done in
+        a.engine.askPassword = { [password] why, _, done in
             asked.append(why)
             DispatchQueue.global().async {
                 try? a.engine.unlock(password: password) // as the menu bar app does with your answer
@@ -171,14 +210,14 @@ final class TouchIDTests: ShrugTestCase {
             }
         }
         guard case .success = a.fs.lookup(3, "key") else { return XCTFail("unlocked while the program waited") }
-        XCTAssertEqual(asked, ["a program is opening \(a.paths.contract(a.paths.mount))/synced/key"])
+        XCTAssertEqual(asked, ["a program is opening \(a.paths.contract(a.paths.mount))/default/synced/key"])
         XCTAssertEqual(touch.prompts.count, 1, "Touch ID was tried first")
     }
 
     func testCancellingThePasswordDialogStaysLocked() throws {
         let (a, touch) = try lockedMac()
         touch.remove() // no Touch ID copy at all: straight to the password
-        a.engine.askPassword = { _, done in done() }
+        a.engine.askPassword = { _, _, done in done() }
         guard case .failure(.acces) = a.fs.lookup(3, "key") else { return XCTFail("refused") }
         XCTAssertFalse(a.engine.isUnlocked)
         XCTAssertEqual(touch.prompts, [])

@@ -18,7 +18,8 @@ public struct IPCResponse: Codable, Sendable {
     /// Machine-readable outcome: "password-needed", "confirm-links", "has-vault", "empty".
     public var code: String?
     public var status: StatusInfo?
-    /// Profile names, or the paths of the links waiting for you to agree to them.
+    /// Profile names, the paths of the links waiting for you to agree to them, or with
+    /// "password-needed" the group the password has to unlock, if it's one.
     public var list: [String]?
 
     public init(ok: Bool, message: String, code: String? = nil, status: StatusInfo? = nil, list: [String]? = nil) {
@@ -55,6 +56,27 @@ public struct LinkInfo: Codable, Sendable {
         self.target = target
         self.state = state
         self.kind = kind
+    }
+}
+
+/// A group, for status: only known while Shrug is unlocked.
+public struct GroupInfo: Codable, Equatable, Sendable {
+    public var name: String
+    public var unlocked: Bool
+    /// Changes to its files that wait for it to unlock before they can upload.
+    public var waiting: Int
+
+    public init(name: String, unlocked: Bool, waiting: Int = 0) {
+        self.name = name
+        self.unlocked = unlocked
+        self.waiting = waiting
+    }
+
+    /// "unlocked", or "locked" with what waits for it.
+    public var state: String {
+        if unlocked { return "unlocked" }
+        if waiting == 0 { return "locked" }
+        return "locked (\(waiting == 1 ? "1 change waits" : "\(waiting) changes wait") to upload until it unlocks)"
     }
 }
 
@@ -103,6 +125,8 @@ public struct StatusInfo: Codable, Sendable {
     public var disk: DiskInfo?
     /// Whether Shrug opens at login; nil outside the installed app, which alone can.
     public var opensAtLogin: Bool?
+    /// The groups besides the default one, by name.
+    public var groups: [GroupInfo]?
 
     public init(setUp: Bool, unlocked: Bool, touchID: Bool, mounted: Bool, mount: String, device: String? = nil,
                 macs: [String] = [], profile: String? = nil, storage: String? = nil, online: Bool? = nil,

@@ -50,18 +50,22 @@ export SHRUG_NO_TOUCHID=1 SHRUG_TEST_KDF_ITERATIONS=1000 SHRUG_SYNC_SECONDS=1 SH
 
 echo "1. The old Shrug"
 BIN="$T/old/.build/debug"
+# Before there were groups, the three folders were at the top of ~/Shrug.
+OLD_TOP="$T/mnt"
+[ -e "$T/old/Sources/ShrugCore/Groups.swift" ] && OLD_TOP="$T/mnt/default"
+NEW_TOP="$T/mnt/default"
 start
 wait_for "it mounts ~/Shrug" 10 mounted
 check "it creates the vault" sh -c "printf '%s\n' '$PW' | env ${MAC[*]} '$BIN/shrug' setup --storage folder --path '$T/bucket' --device mac --profile work"
 printf 'OLD PRIVATE KEY\n' >"$T/home/.ssh/id_upgrade"
 check "it links a key" ctl add "$T/home/.ssh/id_upgrade"
 head -c 200000 /dev/urandom >"$T/big.bin"
-check "it keeps a synced/ file" cp "$T/big.bin" "$T/mnt/synced/big.bin"
-check "a remote/ file" cp "$T/big.bin" "$T/mnt/remote/big.bin"
-check "and a local/ file" sh -c "echo 'this Mac only' > '$T/mnt/local/mine.txt'"
+check "it keeps a synced/ file" cp "$T/big.bin" "$OLD_TOP/synced/big.bin"
+check "a remote/ file" cp "$T/big.bin" "$OLD_TOP/remote/big.bin"
+check "and a local/ file" sh -c "echo 'this Mac only' > '$OLD_TOP/local/mine.txt'"
 wait_for "everything uploads" 20 status_has "up to date"
 mv "$T/bucket" "$T/bucket.away"
-check "a change made offline waits" sh -c "echo 'written offline' > '$T/mnt/synced/offline.txt'"
+check "a change made offline waits" sh -c "echo 'written offline' > '$OLD_TOP/synced/offline.txt'"
 wait_for "...and is waiting when it quits" 10 status_has "1 change waiting"
 quit
 mv "$T/bucket.away" "$T/bucket"
@@ -78,13 +82,16 @@ NEW_FORMAT=$(cat "$T/state/version" 2>/dev/null)
 check "this Mac's files are in this version's format ($OLD_FORMAT -> ${NEW_FORMAT:-none})" test -n "$NEW_FORMAT" -a "$NEW_FORMAT" -ge "$OLD_FORMAT"
 check "the vault is upgraded too" test "$(vault_format)" = "$NEW_FORMAT"
 check "the key reads through its link" grep -q 'OLD PRIVATE KEY' "$T/home/.ssh/id_upgrade"
-check "the link is still ok" sh -c "env ${MAC[*]} '$BIN/shrug' links | grep -q 'ok  ~/.ssh/id_upgrade'"
-check "the synced/ file is intact" cmp "$T/big.bin" "$T/mnt/synced/big.bin"
-check "the remote/ file streams" cmp "$T/big.bin" "$T/mnt/remote/big.bin"
-check "the local/ file is there" grep -q 'this Mac only' "$T/mnt/local/mine.txt"
-check "the offline change went up" sh -c "grep -q 'written offline' '$T/mnt/synced/offline.txt' && env ${MAC[*]} '$BIN/shrug' status | grep -q 'up to date'"
-check "and an edit still syncs" sh -c "echo more >> '$T/mnt/synced/offline.txt'"
+wait_for "the link points at where its file shows now, and is ok" 10 sh -c "[ \"\$(readlink '$T/home/.ssh/id_upgrade')\" = '$NEW_TOP/synced/ssh/id_upgrade' ] && env ${MAC[*]} '$BIN/shrug' links | grep -q 'ok  ~/.ssh/id_upgrade -> default/synced/ssh/id_upgrade'"
+check "~/Shrug shows the default group, holding what was there" sh -c "[ \"\$(ls '$T/mnt' | tr '\n' ' ')\" = 'default ' ] && [ \"\$(ls '$NEW_TOP' | tr '\n' ' ')\" = 'local remote synced ' ]"
+check "the synced/ file is intact" cmp "$T/big.bin" "$NEW_TOP/synced/big.bin"
+check "the remote/ file streams" cmp "$T/big.bin" "$NEW_TOP/remote/big.bin"
+check "the local/ file is there" grep -q 'this Mac only' "$NEW_TOP/local/mine.txt"
+check "the offline change went up" sh -c "grep -q 'written offline' '$NEW_TOP/synced/offline.txt' && env ${MAC[*]} '$BIN/shrug' status | grep -q 'up to date'"
+check "and an edit still syncs" sh -c "echo more >> '$NEW_TOP/synced/offline.txt'"
 wait_for "...up to the bucket" 20 status_has "up to date"
+check "a group can be made, and a file moved into it" sh -c "printf '%s\n' '$PW' | env ${MAC[*]} '$BIN/shrug' group create prod && mv '$NEW_TOP/synced/offline.txt' '$T/mnt/prod/synced/offline.txt' && grep -q 'written offline' '$T/mnt/prod/synced/offline.txt'"
+wait_for "...which syncs" 20 status_has "up to date"
 # Older versions had no ~/ShrugDisk: the first unlock makes one. (Skipped when the old version had it.)
 if [ ! -e "$T/old/Sources/ShrugDaemon/Disk.swift" ]; then
   wait_for "it gets a ~/ShrugDisk" 15 disk_attached

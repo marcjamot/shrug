@@ -27,36 +27,54 @@ enum Outcome {
 /// Removing a link (`shrug remove`, or deleting it yourself) is for this Mac only: the profile
 /// and your other Macs keep it, nothing is put back at the path (the file stays in ~/Shrug),
 /// and `shrug use` offers it again. Deleting a linked file in ~/Shrug removes its link on every
-/// Mac; renaming it there moves the link along.
+/// Mac; renaming it there, or moving it to another group, moves the link along.
+///
+/// A link's target is a path as the store keeps it (see GroupPath): "synced/ssh/id_ed25519" in
+/// the default group, which ~/Shrug shows as default/synced/ssh/id_ed25519. A link into a
+/// locked group is placed like any other; reading through it asks to unlock the group.
 extension Engine {
     enum Found: Equatable { case nothing, ourLink, otherLink, file, folder }
 
-    func mountURL(_ target: String) -> URL { paths.mount.appendingPathComponent(target) }
+    func mountURL(_ target: String) -> URL { paths.mount.appendingPathComponent(GroupPath.shown(target)) }
 
+    /// Where a link to a file in the default group pointed before there were groups, when its
+    /// three folders were at the top of ~/Shrug. Nil for a target in another group.
+    private func oldMountURL(_ target: String) -> URL? {
+        GroupPath.group(of: target) == nil ? paths.mount.appendingPathComponent(target) : nil
+    }
+
+    private func points(_ url: URL, at place: URL) -> Bool {
+        guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else { return false }
+        return dest == place.path || paths.canonical(URL(fileURLWithPath: dest)) == paths.canonical(place)
+    }
+
+    /// A link to `target` from before there were groups counts as Shrug's link to it too:
+    /// `reconcile` points it at the file's place today.
     func found(_ url: URL, _ target: String) -> Found {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return .nothing }
         switch st.st_mode & S_IFMT {
         case S_IFLNK:
-            guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else { return .otherLink }
-            let ours = mountURL(target).path
-            return dest == ours || paths.canonical(URL(fileURLWithPath: dest)) == paths.canonical(URL(fileURLWithPath: ours))
+            return points(url, at: mountURL(target)) || oldMountURL(target).map { points(url, at: $0) } == true
                 ? .ourLink : .otherLink
         case S_IFREG: return .file
         default: return .folder
         }
     }
 
-    /// A file in one of the three folders, like synced/ssh/id_ed25519, that can sync.
+    /// A file in one of a group's three folders, like synced/ssh/id_ed25519 or
+    /// prod/synced/kube/config, that can sync.
     static func isValidTarget(_ t: String) -> Bool {
         let parts = t.split(separator: "/", omittingEmptySubsequences: false)
-        return parts.count >= 2 && FileClass(rawValue: String(parts[0])) != nil
-            && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." } && !Store.isScratch(String(parts.last!))
+        guard parts.first != Substring(GroupPath.defaultName), Store.fileClass(t) != nil, !GroupPath.isFolder(t),
+              GroupPath.group(of: t).map(GroupPath.isValidName) ?? true
+        else { return false }
+        return parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." } && !Store.isScratch(String(parts.last!))
     }
 
     /// Why a link mustn't be placed on this Mac, or nil if it's fine.
     func problem(_ link: Link) -> String? {
-        guard Engine.isValidTarget(link.target) else { return "'\(link.target)' isn't a file Shrug can keep" }
+        guard Engine.isValidTarget(link.target) else { return "'\(GroupPath.shown(link.target))' isn't a file Shrug can keep" }
         guard link.path.hasPrefix("~/") else { return "Shrug only links files in your home folder" }
         let parts = link.path.dropFirst(2).split(separator: "/", omittingEmptySubsequences: false)
         guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return "not a plain path" }
@@ -93,9 +111,11 @@ extension Engine {
         }
     }
 
-    /// Whether Shrug has the link's file here to show (a local/ file is made when missing).
+    /// Whether Shrug has the link's file here to show (a local/ file is made when missing),
+    /// in a group this Mac knows.
     private func available(_ target: String, _ store: Store) -> Bool {
-        store.entry(target)?.kind == .file || Store.fileClass(target) == .local && !store.isDirectory(target)
+        guard store.isInKnownGroup(target) else { return false }
+        return store.entry(target)?.kind == .file || Store.fileClass(target) == .local && !store.isDirectory(target)
     }
 
     /// A link Shrug placed for this path that now points at the old place of a moved file.
@@ -180,6 +200,12 @@ extension Engine {
                         try store.createFile(link.target)
                         filesChanged = true
                     }
+                    if !points(url, at: mountURL(link.target)) {
+                        // From before there were groups: it points where the file used to show.
+                        unlink(url.path)
+                        try place(url, link.target)
+                        notes.append("relinked  \(link.path) -> \(GroupPath.shown(link.target))")
+                    }
                     recorded[link.path] = link.target
                 case .nothing:
                     if recorded[link.path] == link.target {
@@ -187,7 +213,7 @@ extension Engine {
                         recorded[link.path] = nil
                         removedHere.insert(link.path)
                         notice("removed   \(link.path) on this Mac only (you deleted its link). "
-                               + "Your other Macs keep it; the file stays in ~/Shrug/\(link.target)")
+                               + "Your other Macs keep it; the file stays in ~/Shrug/\(GroupPath.shown(link.target))")
                         break
                     }
                     guard have else { break }
@@ -197,7 +223,7 @@ extension Engine {
                     }
                     try place(url, link.target)
                     recorded[link.path] = link.target
-                    notes.append("linked    \(link.path) -> \(link.target)")
+                    notes.append("linked    \(link.path) -> \(GroupPath.shown(link.target))")
                 case .file where recorded[link.path] == link.target:
                     // A program saved by replacing Shrug's link with a real file: that's an edit.
                     try store.importFile(from: url, to: link.target)
@@ -216,7 +242,7 @@ extension Engine {
                     unlink(url.path)
                     try place(url, link.target)
                     recorded[link.path] = link.target
-                    notes.append("relinked  \(link.path) -> \(link.target)")
+                    notes.append("relinked  \(link.path) -> \(GroupPath.shown(link.target))")
                 case .file, .otherLink:
                     // Agreed to here, and this Mac has its own file or link there: it moves
                     // aside to make way, once Shrug's file is here to take its place.
@@ -234,10 +260,13 @@ extension Engine {
                         throw ShrugError("\(error) (this Mac's own \(what) is at \(old))")
                     }
                     recorded[link.path] = link.target
-                    notes.append("linked    \(link.path) -> \(link.target)")
+                    notes.append("linked    \(link.path) -> \(GroupPath.shown(link.target))")
                 case .folder:
                     notes.append("skipped   \(link.path): a folder is in the way")
                 }
+            } catch let locked as GroupLocked {
+                // Taking a file in takes its group's key: it waits, and isn't a failure.
+                notes.append("waiting   \(link.path): \(locked.group) is locked")
             } catch {
                 notice("failed    \(link.path): \(error)")
             }
@@ -306,20 +335,40 @@ extension Engine {
     /// Links `path` to `target` (by default its own path in synced/). When Shrug has no file
     /// there yet, this Mac's file moves in, or an empty one is made. When Shrug has one, this
     /// Mac's own file or link moves aside to "<path>.old".
-    func add(path: String, target: String?, cls: FileClass?) throws -> Outcome {
+    ///
+    /// `target` is the place as ~/Shrug shows it ("prod/synced/kube/config"), or without a
+    /// group, which means the default one. `group` puts it in that group instead. The group
+    /// must be unlocked, which asks for a fingerprint if it isn't.
+    func add(path: String, target: String?, cls: FileClass?, group: String? = nil) throws -> Outcome {
         try requireUnlocked("unlock to add a link")
         try catchUp()
-        guard let store = store, let st = stateCopy() else { throw ShrugError("Shrug is locked") }
+        guard let st = stateCopy() else { throw ShrugError("Shrug is locked") }
         guard st.profile != nil else { throw ShrugError("Pick a profile first: shrug use <name>") }
         let url = paths.expand(path)
         let tilde = paths.contract(url)
         guard tilde.hasPrefix("~/") else { throw ShrugError("Shrug only links files in your home folder") }
-        let link = Link(path: tilde, target: target ?? defaultTarget(tilde, cls ?? .synced))
+        var place = target.map(GroupPath.stored) ?? defaultTarget(tilde, cls ?? .synced)
+        if let group {
+            // A place that names a group has to name this one; one that names none goes in it.
+            let wanted = group == GroupPath.defaultName ? nil : group
+            if let other = GroupPath.group(of: place), other != wanted {
+                throw ShrugError("\(GroupPath.shown(place)) is in the group \(other), not \(group)")
+            }
+            if let wanted, GroupPath.group(of: place) == nil { place = wanted + "/" + place }
+        }
+        let link = Link(path: tilde, target: place)
         if let problem = problem(link) { throw ShrugError("Can't link \(tilde): \(problem)") }
+        if let group = GroupPath.group(of: place) {
+            guard knownGroup(group) != nil else {
+                throw ShrugError("There is no group called '\(group)': 'shrug group create \(group)' makes it")
+            }
+            try requireGroupUnlocked(group, "unlock \(group) to add a link")
+        }
+        guard let store = store else { throw ShrugError("Shrug is locked") }
         let here = found(url, link.target)
         guard here != .folder else { throw ShrugError("\(tilde) is a folder: Shrug links single files") }
         if store.entry(link.target) == nil {
-            guard !store.isDirectory(link.target) else { throw ShrugError("\(link.target) is a folder") }
+            guard !store.isDirectory(link.target) else { throw ShrugError("\(GroupPath.shown(link.target)) is a folder") }
             if here == .file || here == .otherLink {
                 try store.importFile(from: url, to: link.target)
                 unlink(url.path)
@@ -338,7 +387,7 @@ extension Engine {
             links.append(link)
         }
         let notes = reconcile()
-        return .done((notes.isEmpty ? ["linked    \(tilde) -> \(link.target)"] : notes).joined(separator: "\n"))
+        return .done((notes.isEmpty ? ["linked    \(tilde) -> \(GroupPath.shown(link.target))"] : notes).joined(separator: "\n"))
     }
 
     /// Takes a link off this Mac only: the profile and your other Macs keep it, and nothing is
@@ -362,7 +411,7 @@ extension Engine {
             $0.removed = ($0.removed ?? []).union([tilde])
         }
         return "Removed the link at \(tilde) on this Mac only; your other Macs keep it. "
-            + "The file stays in ~/Shrug/\(link.target): delete it there to remove the link on every Mac."
+            + "The file stays in ~/Shrug/\(GroupPath.shown(link.target)): delete it there to remove the link on every Mac."
     }
 
     /// After a rename in ~/Shrug: links to what moved follow it.
@@ -471,7 +520,7 @@ extension Engine {
                 case .folder: (state, kind) = ("a folder is in the way", .needsYou)
                 }
             }
-            return LinkInfo(path: link.path, target: link.target, state: state, kind: kind)
+            return LinkInfo(path: link.path, target: GroupPath.shown(link.target), state: state, kind: kind)
         }
     }
 }

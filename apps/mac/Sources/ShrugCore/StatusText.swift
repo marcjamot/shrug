@@ -50,6 +50,9 @@ extension StatusInfo {
             state = "up to date" + (lastSync.map { " (checked \(StatusInfo.ago($0, now: now)))" } ?? "")
         }
         out.append("Storage:   \(storage ?? "-"): \(state)")
+        if let groups, !groups.isEmpty {
+            out.append("Groups:    " + groups.map { "\($0.name): \($0.state)" }.joined(separator: ", "))
+        }
         diskLine()
         if let trusted, !trusted.isEmpty {
             let names = trusted.map { $0 == trustedHere ? "\($0) (this network)" : $0 }

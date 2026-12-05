@@ -1,0 +1,9 @@
+{
+  "keyring" : {
+    "iterations" : 1000,
+    "kdf" : "pbkdf2-sha256",
+    "salt" : "xNeIH/vtR/YtZda6Nv5iZw==",
+    "wrappedKey" : "mp4zo7anH74zn0TBeFjyDckw/BZ0O6hS5XT2dJxUHADo54+LzfLv/RxkoP47POGT6R2BrpRB7o7F+ODR"
+  },
+  "version" : 4
+}

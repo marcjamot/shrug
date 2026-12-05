@@ -22,6 +22,11 @@ import ShrugNFS
 /// - A file that can't sync (a damaged copy here, an object the storage won't hand over) is left
 ///   for the next pass and shown in status, and the rest goes on. Trouble with the storage as a
 ///   whole ends the pass.
+/// - A locked group stays in step as far as that goes without its key: names, folders, deletes
+///   and downloads do; a file changed here waits to upload until its group unlocks, since
+///   sealing the copy that goes up takes the key. A download for a locked group is checked
+///   against its sealed header (the file it names, its id, its exact size), and each chunk is
+///   checked when it is read, as a remote/ file's always is.
 final class Replicator {
     unowned let engine: Engine
     private let passLock = NSLock()
@@ -85,6 +90,7 @@ final class Replicator {
             guard engine.isCurrent(s) else { return }
             if try upgradeVault(s, objects) { objects = try listing(s) }
             try syncMacs(s, objects)
+            let deleted = try syncGroups(s, objects)
             var skipped: [Skipped] = []
             var linksChanged = false
             let profileFailed = try alone(s) { linksChanged = try downloadProfile(s, objects) }
@@ -92,6 +98,7 @@ final class Replicator {
                 skipped.append(Skipped(what: "The profile", why: "couldn't download (\(why))", download: true))
             }
             let unknown = try download(s, objects, &skipped)
+            dropDeleted(s, deleted)
             try upload(s, objects, skipping: unknown, markers: false, &skipped)
             // Ours would replace one this Mac couldn't read: that waits too.
             if profileFailed == nil, let why = try alone(s, { try uploadProfile(s) }) {
@@ -235,6 +242,73 @@ final class Replicator {
         if sorted != st.macs { engine.updateState { $0.macs = sorted } }
     }
 
+    // MARK: - Groups
+
+    /// Takes the groups from the bucket: their records, each with the group's key wrapped by
+    /// the Shrug password. A record this Mac can't read changes nothing it knows. Shrug never
+    /// removes objects, so a record that is missing goes back up from what this Mac knows.
+    private func syncGroups(_ s: Session, _ objects: [String: StoredObject]) throws -> [String: String] {
+        guard let st = engine.stateCopy() else { return [:] }
+        var deleted: [String: String] = [:]
+        let before = st.groups ?? []
+        var known: [String: KnownGroup] = [:]
+        for g in before { known[s.keys.groupKey(g.record.name)] = g }
+        var groups: [KnownGroup] = []
+        for o in objects.values.sorted(by: { $0.key < $1.key }) where o.key.hasPrefix("m/g/") {
+            let old = known[o.key]
+            if let old, old.version == o.version || old.deletedVersion == o.version {
+                groups.append(old)
+                if old.deletedVersion == o.version { deleted[old.record.name] = o.version }
+                continue
+            }
+            // Trouble fetching it ends the pass: only a record that is here and doesn't open is skipped.
+            let data = try s.storage.get(o.key, version: o.version)
+            guard let record = try? s.keys.openMeta(GroupRecord.self, data, key: o.key),
+                  GroupPath.isValidName(record.name), s.keys.groupKey(record.name) == o.key,
+                  (try? record.keyring.validate()) != nil
+            else {
+                engine.log("skipped a group's record that doesn't open with this vault")
+                if let old { groups.append(old) }
+                continue
+            }
+            guard record.deletedAt == nil else {
+                // Deleted on another Mac. Whether it goes here too is decided after the
+                // downloads, which may be about to remove what this Mac has in it (`dropDeleted`).
+                if let old {
+                    groups.append(old)
+                    deleted[old.record.name] = o.version
+                }
+                continue
+            }
+            groups.append(KnownGroup(record: record, version: o.version))
+        }
+        for (key, old) in known where objects[key] == nil {
+            let version = try s.storage.put(key, data: s.keys.sealMeta(old.record, key: key), replacing: nil)
+            groups.append(KnownGroup(record: old.record, version: version))
+        }
+        guard engine.isCurrent(s) else { return [:] }
+        engine.setKnownGroups(groups)
+        return deleted
+    }
+
+    /// Groups deleted on another Mac (by name, with the bucket version of the record that says
+    /// so) go here too, once this Mac has nothing in them. One it still has files in stays as
+    /// it was: without the group they'd be out of reach. That is said once.
+    private func dropDeleted(_ s: Session, _ deleted: [String: String]) {
+        guard !deleted.isEmpty, engine.isCurrent(s), var groups = engine.stateCopy()?.groups else { return }
+        for (name, version) in deleted {
+            guard let i = groups.firstIndex(where: { $0.record.name == name }) else { continue }
+            if s.store.tree(name).allSatisfy({ $0.1.unsaved }) {
+                groups.remove(at: i)
+            } else if groups[i].deletedVersion != version {
+                groups[i].deletedVersion = version
+                engine.notify("The group '\(name)' was deleted on another Mac, but this Mac still has files in it. "
+                    + "Move them to another group: they no longer sync. Then 'shrug group delete \(name)' here.")
+            }
+        }
+        engine.setKnownGroups(groups)
+    }
+
     // MARK: - The profile
 
     /// Takes the profile from the bucket if it's newer than this Mac's. Returns whether the links changed.
@@ -292,7 +366,7 @@ final class Replicator {
             if let known, s.store.rawEntry(known)?.version == obj.version { continue }
             if let why = try alone(s, { try take(obj, s) }) {
                 failed.insert(obj.key)
-                skipped.append(Skipped(what: known ?? "A file in the storage", why: "couldn't download (\(why))", download: true))
+                skipped.append(Skipped(what: known.map(GroupPath.shown) ?? "A file in the storage", why: "couldn't download (\(why))", download: true))
             }
         }
         restoreMissing(s, objects)
@@ -303,10 +377,13 @@ final class Replicator {
     private func take(_ obj: StoredObject, _ s: Session) throws {
         let prefix = try s.storage.get(obj.key, range: 0...(ObjectFormat.contentOffset - 1), version: obj.version)
         guard let h = try? ObjectFormat.decodeHeader(prefix, keys: s.keys, objectKey: obj.key),
-              s.keys.objectKey(h.path) == obj.key, let cls = Store.fileClass(h.path), cls != .local else {
+              s.keys.objectKey(h.path) == obj.key, let cls = Store.fileClass(h.path), cls != .local,
+              !GroupPath.isFolder(h.path) else {
             engine.log("skipped an object that doesn't open with this vault")
             return
         }
+        // In a group this Mac doesn't know (deleted, most likely): there's no folder to show it in.
+        guard s.store.isInKnownGroup(h.path) else { return }
         if let local = s.store.rawEntry(h.path) {
             if local.dirty && local.editedAt >= h.editedAt {
                 s.store.update(h.path) { $0.version = obj.version } // ours is newer and will replace it
@@ -315,14 +392,14 @@ final class Replicator {
             if local.editedAt > h.editedAt {
                 // Older than what this Mac already has: the bucket went backwards.
                 if local.kind == .file && !s.store.hasLocalCopy(h.path, local) {
-                    engine.notify("The storage went back to an older \(h.path); Shrug won't use it")
+                    engine.notify("The storage went back to an older \(GroupPath.shown(h.path)); Shrug won't use it")
                     return
                 }
                 s.store.update(h.path) {
                     $0.version = obj.version
                     $0.dirty = true
                 }
-                engine.notify("The storage went back to an older \(h.path); this Mac's newer copy went up again")
+                engine.notify("The storage went back to an older \(GroupPath.shown(h.path)); this Mac's newer copy went up again")
                 return
             }
         }
@@ -331,7 +408,7 @@ final class Replicator {
 
     private func apply(_ h: ObjectHeader, _ obj: StoredObject, _ s: Session) throws {
         if h.kind == .file && !h.fitsSize(of: obj) {
-            engine.notify("The storage's copy of \(h.path) is damaged or was changed outside Shrug; Shrug won't use it")
+            engine.notify("The storage's copy of \(GroupPath.shown(h.path)) is damaged or was changed outside Shrug; Shrug won't use it")
             return
         }
         let previous = s.store.rawEntry(h.path)
@@ -345,8 +422,10 @@ final class Replicator {
             guard try s.storage.download(obj.key, to: tmp, version: obj.version) == obj.version else {
                 throw StorageError.conflict
             }
-            guard let checked = try? ObjectFormat.verifiedHeader(of: tmp, keys: s.keys, objectKey: obj.key), checked == h else {
-                engine.notify("The storage's copy of \(h.path) is damaged or was changed outside Shrug; kept this Mac's")
+            // Without its group's key (the group is locked), as far as the header goes.
+            guard let checked = try? ObjectFormat.verifiedHeader(of: tmp, keys: s.keys, objectKey: obj.key,
+                                                                 content: s.store.sharedKey(h.path)), checked == h else {
+                engine.notify("The storage's copy of \(GroupPath.shown(h.path)) is damaged or was changed outside Shrug; kept this Mac's")
                 return
             }
             chmod(tmp.path, 0o600)
@@ -374,14 +453,14 @@ final class Replicator {
             && objects[s.store.objectKey(p)] == nil {
             if e.kind == .file && !s.store.hasLocalCopy(p, e) {
                 s.store.drop(p)
-                engine.notify("\(p) was removed from the storage outside Shrug, and only the storage had it")
+                engine.notify("\(GroupPath.shown(p)) was removed from the storage outside Shrug, and only the storage had it")
                 continue
             }
             s.store.update(p) {
                 $0.dirty = true
                 $0.version = nil
             }
-            if e.kind == .file { engine.notify("\(p) was missing from the storage; this Mac's copy went back up") }
+            if e.kind == .file { engine.notify("\(GroupPath.shown(p)) was missing from the storage; this Mac's copy went back up") }
         }
     }
 
@@ -409,6 +488,8 @@ final class Replicator {
                 continue
             }
             if e.kind == .deleted && !markers { continue }
+            // Sealing the copy that goes up takes the group's key: it waits for the group to unlock.
+            if e.kind == .file && !s.store.isOpen(GroupPath.group(of: path)) { continue }
             let why = try alone(s) {
                 if e.kind == .file {
                     try uploadFile(path, key, s)
@@ -420,7 +501,7 @@ final class Replicator {
                     s.store.uploaded(path, gen: e.gen, version: version, sealedCopy: nil)
                 }
             }
-            if let why { skipped.append(Skipped(what: path, why: "couldn't upload (\(why))", download: false)) }
+            if let why { skipped.append(Skipped(what: GroupPath.shown(path), why: "couldn't upload (\(why))", download: false)) }
         }
     }
 
@@ -516,6 +597,7 @@ final class Replicator {
         let id = "\(key)@\(version)#\(index)"
         if let c = cached(id) { return c }
         let fileID = try remoteFileID(s, path, e, key: key, version: version)
+        let master = try s.store.contentKey(path, local: false)
         let cs = Int64(EncFormat.chunkSize)
         let count = Int((e.size + cs - 1) / cs)
         let last = min(count - 1, index + Replicator.readAhead - 1)
@@ -529,7 +611,7 @@ final class Replicator {
         for i in index...last {
             let length = plainLength(i) + EncFormat.overhead
             guard cursor + length <= data.endIndex else { throw ShrugError("Short read from the storage") }
-            let plain = try EncFormat.openChunk(data.subdata(in: cursor..<(cursor + length)), master: s.keys.master,
+            let plain = try EncFormat.openChunk(data.subdata(in: cursor..<(cursor + length)), master: master,
                                                 fileID: fileID, index: i)
             remember("\(key)@\(version)#\(i)", plain)
             cursor += length
@@ -548,7 +630,8 @@ final class Replicator {
         let tmp = scratch
         defer { unlink(tmp.path) }
         guard try s.storage.download(key, to: tmp, version: version) == version else { throw StorageError.conflict }
-        let h = try ObjectFormat.verifiedHeader(of: tmp, keys: s.keys, objectKey: key)
+        let h = try ObjectFormat.verifiedHeader(of: tmp, keys: s.keys, objectKey: key,
+                                                content: s.store.contentKey(path, local: false))
         guard h.path == path, h.editedAt == e.editedAt else { throw ShrugError("The storage returned another version of the file") }
         chmod(tmp.path, 0o600)
         let l = s.store.fileLock(path)

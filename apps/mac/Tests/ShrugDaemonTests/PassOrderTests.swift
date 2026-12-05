@@ -36,7 +36,7 @@ final class PassOrderTests: ShrugTestCase {
     }
 
     func target(_ m: Mac, _ path: String) -> String? {
-        m.engine.status().links.first { $0.path == path }?.target
+        m.engine.stateCopy()?.links.first { $0.path == path }?.target
     }
 
     /// When an object last changed in the bucket, in nanoseconds.

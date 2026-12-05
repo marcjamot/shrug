@@ -57,9 +57,20 @@ struct Entry: Codable {
     }
 }
 
+/// A file's content can't be opened, or sealed again, because its group is locked.
+struct GroupLocked: Error, CustomStringConvertible {
+    let group: String
+    var description: String { "The group '\(group)' is locked" }
+}
+
 /// What's in ~/Shrug on this Mac. Lives in memory only while unlocked; on disk it's
 /// sealed with the local key, so a locked Mac doesn't even reveal file names.
-/// Paths look like "synced/ssh/id_ed25519".
+/// Paths look like "synced/ssh/id_ed25519" in the default group and "prod/synced/kube/config"
+/// in any other (see GroupPath).
+///
+/// The index holds every group's names, sizes and times, so a locked group can be listed and
+/// kept in step with the bucket. Its files' content is sealed with the group's own keys, which
+/// are only here while the group is unlocked (see `openGroup`).
 ///
 /// Saving a change adds it to a journal (see SavedIndex), so it costs the same however much
 /// is in ~/Shrug:
@@ -74,6 +85,7 @@ final class Store {
     let keys: VaultKeys
     let localKey: SymmetricKey
     let clock: Clock
+    private let macName: String
     private let lock = NSRecursiveLock()
     private var entries: [String: Entry] = [:]
     private var byObjectKey: [String: String] = [:]
@@ -97,6 +109,13 @@ final class Store {
     private var fileLocks: [String: NSLock] = [:]
     /// Set on lock; read under `lock`.
     private var closed = false
+    /// The groups this Mac knows besides the default one, and the keys of those that are unlocked.
+    private var groups: Set<String>
+    private var groupKeys: [String: GroupKeys] = [:]
+    /// Content the check at unlock couldn't open with the default group's keys, while there
+    /// are other groups: it may be one of theirs, so it waits for them to unlock (see `adopt`).
+    private var unopened: [URL]
+    private var unopenedLocal: [URL]
 
     /// One save at a time. Guards the saved index and the two flags below.
     private let saveLock = NSLock()
@@ -113,12 +132,16 @@ final class Store {
     /// A journal shorter than this is never worth folding into the index.
     var shortJournal = 1 << 20
 
-    /// `macName` names the folder that content whose name is lost comes back in.
-    init(paths: ShrugPaths, keys: VaultKeys, localKey: SymmetricKey, clock: Clock, macName: String) throws {
+    /// `macName` names the folder that content whose name is lost comes back in. `groups` are
+    /// the groups this Mac knows, all locked to begin with.
+    init(paths: ShrugPaths, keys: VaultKeys, localKey: SymmetricKey, clock: Clock, macName: String,
+         groups: Set<String> = []) throws {
         self.paths = paths
         self.keys = keys
         self.localKey = localKey
         self.clock = clock
+        self.macName = macName
+        self.groups = groups
         // What the scratch folder held belonged to the last unlock.
         try? FileManager.default.removeItem(at: paths.scratchStore)
         for dir in [paths.objectStore, paths.localStore, paths.scratchStore] {
@@ -129,8 +152,13 @@ final class Store {
         let loaded = try index.load()
         ignoredJournalBytes = loaded.ignored
         var saved = loaded.entries
-        repair = StoreCheck(paths: paths, keys: keys, localKey: localKey, now: clock.nowMs, macName: macName)
-            .run(&saved, loaded)
+        var report = StoreCheck(paths: paths, keys: keys, localKey: localKey, now: clock.nowMs, macName: macName)
+            .run(&saved, loaded, keepUnopened: !groups.isEmpty)
+        unopened = report.unopened
+        unopenedLocal = report.unopenedLocal
+        report.unopened = []
+        report.unopenedLocal = []
+        repair = report
         for (p, e) in saved { put(p, e) }
         unrecorded = []
         mustFlush = false
@@ -342,6 +370,7 @@ final class Store {
         let all = entries
         let last = changes(for: unrecorded)
         closed = true
+        groupKeys = [:]
         entries = [:]
         byObjectKey = [:]
         names = [:]
@@ -363,8 +392,24 @@ final class Store {
 
     // MARK: - Paths
 
+    /// Which of its group's three folders a path is in.
     static func fileClass(_ path: String) -> FileClass? {
-        FileClass(rawValue: String(path.split(separator: "/", maxSplits: 1).first ?? ""))
+        let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
+        guard let first = parts.first else { return nil }
+        if let cls = FileClass(rawValue: String(first)) { return cls }
+        return parts.count > 1 ? FileClass(rawValue: String(parts[1])) : nil
+    }
+
+    /// What decides the key a path's content is sealed with: its group (nil is the default
+    /// one), and whether it stays on this Mac. Content moving between two of these is sealed
+    /// again (see `rename`).
+    struct Sealing: Equatable {
+        let group: String?
+        let local: Bool
+    }
+
+    static func sealing(_ path: String) -> Sealing {
+        Sealing(group: GroupPath.group(of: path), local: fileClass(path) == .local)
     }
 
     static func parent(_ path: String) -> String {
@@ -416,6 +461,117 @@ final class Store {
         entry.unsaved || Store.fileClass(path) == .local
     }
 
+    /// The key that seals a path's content: this Mac's (`local`: content kept only here) or the
+    /// vault's in the default group, the group's own in any other. Throws GroupLocked while
+    /// that group is locked.
+    func contentKey(_ path: String, local: Bool) throws -> SymmetricKey {
+        guard let group = GroupPath.group(of: path) else { return local ? localKey : keys.master }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let keys = groupKeys[group] else { throw GroupLocked(group: group) }
+        return local ? keys.local : keys.shared
+    }
+
+    /// The key a file in the bucket is sealed with, or nil while its group is locked.
+    func sharedKey(_ path: String) -> SymmetricKey? { try? contentKey(path, local: false) }
+
+    // MARK: - Groups
+
+    /// The groups this Mac knows now. One that is gone locks.
+    func setGroups(_ names: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        groups = names
+        groupKeys = groupKeys.filter { names.contains($0.key) }
+    }
+
+    var groupNames: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return groups
+    }
+
+    func hasGroup(_ name: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return groups.contains(name)
+    }
+
+    /// Whether a path is in the default group or one this Mac knows.
+    func isInKnownGroup(_ path: String) -> Bool {
+        GroupPath.group(of: path).map(hasGroup) ?? true
+    }
+
+    /// Whether a group's content can be read and changed: always for the default group (nil).
+    func isOpen(_ group: String?) -> Bool {
+        guard let group else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        return groupKeys[group] != nil
+    }
+
+    var openGroups: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(groupKeys.keys)
+    }
+
+    /// Unlocks a group with its key, and looks again at content the check at unlock couldn't
+    /// open (see `adopt`). Returns what that found, or nil if the group isn't known (or Shrug
+    /// locked meanwhile), in which case nothing is unlocked.
+    func openGroup(_ name: String, key: SymmetricKey) -> StoreCheck.Report? {
+        lock.lock()
+        guard !closed, groups.contains(name) else {
+            lock.unlock()
+            return nil
+        }
+        let keys = GroupKeys(key: key, localKey: localKey)
+        groupKeys[name] = keys
+        lock.unlock()
+        return adopt(name, keys)
+    }
+
+    func closeGroup(_ name: String) {
+        lock.lock()
+        groupKeys[name] = nil
+        lock.unlock()
+    }
+
+    /// Content the index doesn't know, which the default group's keys didn't open: what this
+    /// group's keys open comes back in it, as the check at unlock brings back the default
+    /// group's (see StoreCheck). The rest waits for the other groups.
+    private func adopt(_ group: String, _ groupKeys: GroupKeys) -> StoreCheck.Report {
+        var report = StoreCheck.Report()
+        lock.lock()
+        var (objects, locals, before) = (unopened, unopenedLocal, entries)
+        lock.unlock()
+        guard !objects.isEmpty || !locals.isEmpty else { return report }
+        let check = StoreCheck(paths: paths, keys: keys, localKey: localKey, now: clock.nowMs, macName: macName)
+        // What an entry came to use since the check (a download, most likely) is that entry's now.
+        var used: Set<String> = []
+        for (path, e) in before where e.kind == .file {
+            if let blob = e.blob { used.insert(blob) }
+            if Store.fileClass(path) != .local { used.insert(check.objectName(path)) }
+        }
+        objects.removeAll { used.contains($0.lastPathComponent) }
+        locals.removeAll { used.contains($0.lastPathComponent) }
+        var placing = StoreCheck.Placing(entries: before)
+        check.place(objects, locals, &placing, &report, shared: groupKeys.shared, local: groupKeys.local, group: group,
+                    keepUnopened: true)
+        lock.lock()
+        if !closed {
+            // A path a program took meanwhile keeps what it has: that content waits for the next unlock.
+            for (path, e) in placing.entries where before[path] == nil && entries[path] == nil { put(path, e) }
+            unopened = report.unopened
+            unopenedLocal = report.unopenedLocal
+        }
+        lock.unlock()
+        if report.changed { save() }
+        report.unopened = []
+        report.unopenedLocal = []
+        return report
+    }
+
     // MARK: - Queries
 
     /// The entry, unless it's a delete marker.
@@ -436,6 +592,9 @@ final class Store {
         if FileClass(rawValue: path) != nil { return true }
         lock.lock()
         defer { lock.unlock() }
+        // A group's own folder, and its three.
+        if groups.contains(path) { return true }
+        if GroupPath.isFolder(path), let group = GroupPath.group(of: path) { return groups.contains(group) }
         if let e = entries[path], e.kind != .deleted { return e.kind == .dir }
         return names[path] != nil
     }
@@ -643,13 +802,13 @@ final class Store {
     func open(_ path: String, writable: Bool) throws -> EncryptedFile {
         guard let e = entry(path), e.kind == .file else { throw ShrugError("Not a file") }
         let local = isLocalOnly(path, e)
-        return try EncryptedFile(url: backingURL(path, e), master: local ? localKey : keys.master, writable: writable,
+        return try EncryptedFile(url: backingURL(path, e), master: contentKey(path, local: local), writable: writable,
                                  base: local ? 0 : ObjectFormat.contentOffset)
     }
 
     /// A new, empty file (replacing a delete marker if there is one).
     func createFile(_ path: String, mode: UInt16 = 0o600) throws {
-        guard let cls = Store.fileClass(path) else { throw ShrugError("Not in a Shrug folder") }
+        guard let cls = Store.fileClass(path), isInKnownGroup(path) else { throw ShrugError("Not in a Shrug folder") }
         lock.lock()
         let isClosed = closed
         lock.unlock()
@@ -738,8 +897,8 @@ final class Store {
     /// Tests only: called as a move reaches each step.
     var moveStep: ((MoveStep) -> Void)?
 
-    /// Moves a file or folder (and everything in it), within one of the three folders or from
-    /// one to another.
+    /// Moves a file or folder (and everything in it), within one of the three folders, from
+    /// one to another, or to another group.
     ///
     /// Each file's content goes where its new path keeps it. Within local/, and for an unsaved
     /// file, it stays where it is, under its random name. Between or within synced/ and remote/,
@@ -749,6 +908,9 @@ final class Store {
     /// file, with the file's lock held until the move is done, so an upload, a download or a
     /// write can't change it meanwhile. Either way the old copy loses its name only after the
     /// move is saved, so a crash at any point leaves the content where the index finds it.
+    ///
+    /// A move to another group is sealed again the same way, under that group's keys, unsaved
+    /// files included. Both groups must be unlocked: it throws GroupLocked otherwise.
     ///
     /// 1. Each copy gets a second name, or is sealed again (and put on the disk, through its
     ///    cache), under a temporary name next to its new place. A crash leaves temporary files,
@@ -768,19 +930,33 @@ final class Store {
     /// If a step fails (a new name can't be made, a copy can't be read or written), nothing
     /// changes, the temporary files go, and this throws.
     func rename(_ from: String, _ to: String) throws {
-        let resealing = (Store.fileClass(from) == .local) != (Store.fileClass(to) == .local)
-        let (moving, held) = entriesToMove(from, locking: resealing)
+        let resealing = Store.sealing(from) != Store.sealing(to)
+        let regrouping = Store.sealing(from).group != Store.sealing(to).group
+        let (moving, held) = entriesToMove(from, locking: resealing, unsaved: regrouping)
         defer { for l in held { l.unlock() } }
         guard !moving.isEmpty else { throw ShrugError("Nothing to move") }
         var made: [(temporary: URL, place: URL)] = []
         var old: [URL] = []
-        // The random names of files moving into local/.
+        // The random names of files moving into local/, and of unsaved ones moving to another group.
         var blobs: [String: String] = [:]
         do {
-            for (path, e) in moving where e.kind == .file && !e.unsaved && (resealing || Store.fileClass(path) != .local) {
-                guard hasLocalCopy(path, e) else { throw ShrugError("A remote/ file to move isn't on this Mac") }
+            for (path, e) in moving where e.kind == .file {
                 let new = to + path.dropFirst(from.count)
                 var placed = e
+                if e.unsaved {
+                    // Stays where it is, unless another group's key has to seal it.
+                    guard regrouping else { continue }
+                    placed.blob = ShrugCrypto.randomHex()
+                    blobs[path] = placed.blob
+                    let place = backingURL(new, placed)
+                    let temporary = place.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
+                    made.append((temporary, place))
+                    try reseal(path, to: temporary, as: new, local: true)
+                    old.append(backingURL(path, e))
+                    continue
+                }
+                guard resealing || Store.fileClass(path) != .local else { continue }
+                guard hasLocalCopy(path, e) else { throw ShrugError("A remote/ file to move isn't on this Mac") }
                 if Store.fileClass(new) == .local {
                     placed.blob = ShrugCrypto.randomHex()
                     blobs[path] = placed.blob
@@ -789,7 +965,7 @@ final class Store {
                 let temporary = place.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
                 made.append((temporary, place))
                 if resealing {
-                    try reseal(path, to: temporary, local: Store.fileClass(new) == .local)
+                    try reseal(path, to: temporary, as: new, local: Store.fileClass(new) == .local)
                 } else if link(backingURL(path, e).path, temporary.path) != 0 {
                     throw ShrugError("Cannot give a local copy its new name: \(String(cString: strerror(errno)))")
                 }
@@ -847,6 +1023,7 @@ final class Store {
             let outside = Store.fileClass(new) != .local
             moved.cached = outside && e.kind == .file
             if e.unsaved {
+                if let blob = blobs[path] { moved.blob = blob }
                 put(path, nil)
                 put(new, moved)
                 continue
@@ -877,13 +1054,14 @@ final class Store {
     }
 
     /// The entries a move takes: the path's and everything below it, shortest path first. With
-    /// `locking`, the saved files among them are locked (in order, so two moves never wait on
-    /// each other), and the entries read again until no file came or went meanwhile.
-    private func entriesToMove(_ from: String, locking: Bool) -> ([(String, Entry)], [NSLock]) {
+    /// `locking`, the saved files among them (with `unsaved`, the unsaved ones too) are locked,
+    /// in order, so two moves never wait on each other, and the entries read again until no
+    /// file came or went meanwhile.
+    private func entriesToMove(_ from: String, locking: Bool, unsaved: Bool) -> ([(String, Entry)], [NSLock]) {
         var held: [String] = []
         while true {
             let moving = tree(from).sorted { $0.0.count < $1.0.count }
-            let files = locking ? moving.filter { $0.1.kind == .file && !$0.1.unsaved }.map(\.0).sorted() : []
+            let files = locking ? moving.filter { $0.1.kind == .file && (unsaved || !$0.1.unsaved) }.map(\.0).sorted() : []
             if files == held { return (moving, held.map(fileLock)) }
             for p in held { fileLock(p).unlock() }
             for p in files { fileLock(p).lock() }
@@ -891,13 +1069,13 @@ final class Store {
         }
     }
 
-    /// Seals a file's content again into a new file at `url`, for its place in local/ (this
-    /// Mac's key, from the start of the file) or outside it (the vault key, after a blank
-    /// prefix, as a copy not yet uploaded), and puts it on the disk. Called with the file's
-    /// lock held.
-    private func reseal(_ path: String, to url: URL, local: Bool) throws {
+    /// Seals a file's content again into a new file at `url`, for its place at `new`: kept on
+    /// this Mac only (`local`: that key, from the start of the file) or not (the key its copy
+    /// in the bucket has, after a blank prefix, as a copy not yet uploaded), and puts it on the
+    /// disk. The keys are those of each path's group. Called with the file's lock held.
+    private func reseal(_ path: String, to url: URL, as new: String, local: Bool) throws {
         _ = try open(path, writable: false).reencrypt(to: url, prefix: local ? Data() : ObjectFormat.blankPrefix(),
-                                                      master: local ? localKey : keys.master)
+                                                      master: contentKey(new, local: local))
         try putOnDisk(url, throughCache: false)
     }
 

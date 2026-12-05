@@ -716,7 +716,7 @@ final class RepairTests: ShrugTestCase {
         XCTAssertEqual(b.engine.stateCopy()?.links.map(\.path), both, "both links stay in the profile")
         XCTAssertEqual(a.engine.stateCopy()?.links.map(\.path), both)
         XCTAssertEqual(try a.text("synced/config/tool/token"), "synced token")
-        XCTAssertEqual(a.engine.status().links.first { $0.target == "synced/config/tool/token" }?.state, "ok")
+        XCTAssertEqual(a.engine.status().links.first { $0.target == "default/synced/config/tool/token" }?.state, "ok")
         XCTAssertEqual(a.engine.found(a.home(".config/tool/token"), "synced/config/tool/token"), .ourLink)
         XCTAssertEqual(try recovered(a, .local), ["local key"])
     }

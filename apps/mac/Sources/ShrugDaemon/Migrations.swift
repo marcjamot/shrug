@@ -29,6 +29,7 @@ enum Migrations {
     static let steps: [Step] = [
         Step(format: 3, local: Format3.local, vault: Format3.vault),
         Step(format: 4, local: Format4.local, vault: Format4.vault),
+        Step(format: 5, local: Format5.local, vault: Format5.vault),
     ]
 
     static var current: Int { steps.last?.format ?? oldest }
@@ -221,5 +222,21 @@ enum Format4 {
 
     /// Nothing to convert. The vault may hold files larger than 1 GiB from here on, which an
     /// older Shrug takes for damage: the new number has it ask for an update instead.
+    static func vault(_ v: VaultUpgrade) throws {}
+}
+
+/// Format 5: groups. ~/Shrug shows a folder per group, and what was at its top is in default/.
+enum Format5 {
+    /// Nothing to convert. Paths in the default group are kept as they always were, without a
+    /// group in front of them (see GroupPath), so the index, the settings and the links in them
+    /// stay as they are. The links on disk still point where the files used to show
+    /// (~/Shrug/synced/…): the first check of the links after unlocking points each at
+    /// ~/Shrug/default/synced/… (see `Engine.reconcile`). From here on the index may hold paths
+    /// in other groups, which an older Shrug can't place: the new number has it ask for an update.
+    static func local(_ files: LocalUpgrade) throws {}
+
+    /// Nothing to convert here either: every object keeps its name and its content. The vault
+    /// may hold groups' records and files sealed with their keys from here on, which an older
+    /// Shrug would take for damage: the new number has it ask for an update instead.
     static func vault(_ v: VaultUpgrade) throws {}
 }

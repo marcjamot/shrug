@@ -107,7 +107,7 @@ final class ScreenLockTests: ShrugTestCase {
             return asked
         }
 
-        func askPassword(_ why: String, _ done: @escaping () -> Void) {
+        func askPassword(_ why: String, _ group: String?, _ done: @escaping () -> Void) {
             lock.lock()
             asked.append(why)
             lock.unlock()

@@ -17,7 +17,9 @@ import XCTest
 ///
 /// format2 was made by Shrug e17cd90, the last format-2 version, and format3 by 49826da, the
 /// last format-3 one. format3 also holds two of the ._ files macOS adds, which Shrug saved like
-/// any other file until format 4: synced/docs/._note.txt and local/._only-here.txt.
+/// any other file until format 4: synced/docs/._note.txt and local/._only-here.txt. format4 was
+/// made by a9e551b, the last format-4 one. Up to format 4 there were no groups: the three folders
+/// were at the top of ~/Shrug, which is where a fixture's Mac has its link pointing (see `install`).
 ///
 /// Before changing a format, write a fixture of the current one with the current code:
 ///   FIXTURE_OUT=$PWD/Tests/ShrugDaemonTests/Fixtures/format<N> swift test --filter testWriteCurrentFormatFixture
@@ -244,6 +246,81 @@ final class MigrationTests: ShrugTestCase {
         b.sync()
         try assertFixtureContents(b)
         XCTAssertEqual(try b.names("synced/docs"), ["new.txt", "note.txt"])
+    }
+
+    /// Format 5 brought groups. What a format-4 Shrug wrote is the default group's, as it is:
+    /// nothing is sealed or uploaded again, and only the links move to where the files show now.
+    func testFormat4UpgradesIntoTheDefaultGroup() throws {
+        let m = try install(fixture("format4"))
+        XCTAssertEqual(try Migrations.localFormat(m.paths), 4)
+        XCTAssertEqual(vaultFormat, 4)
+        let before = try FolderStorage(root: bucket).list(prefix: "f/")
+        let ids = try contentFileIDs()
+        let link = m.home(".ssh/id_fixture")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path),
+                       m.paths.mount.appendingPathComponent("synced/ssh/id_fixture").path)
+
+        try m.engine.unlock(password: fixturePassword)
+        XCTAssertEqual(try Migrations.localFormat(m.paths), Migrations.current, "this Mac's files upgrade on unlock")
+        try assertBothCopies(m)
+        try assertLocalCopies(m)
+        XCTAssertEqual(try m.names(""), [VaultFS.neverIndex, "default"])
+        XCTAssertEqual(try m.names("default"), ["local", "synced", "remote"])
+        XCTAssertEqual(try m.names("local"), ["only-here.txt"])
+        XCTAssertNil(m.engine.status().groups?.first, "there are no other groups yet")
+        XCTAssertEqual(m.engine.status().waiting, 1, "what was waiting to upload still is")
+
+        m.sync()
+        XCTAssertNil(m.engine.status().problem)
+        XCTAssertEqual(vaultFormat, Migrations.current, "the vault upgrades in the first pass")
+        try assertFixtureContents(m)
+        XCTAssertEqual(m.engine.status().waiting, 0)
+        let after = try FolderStorage(root: bucket).list(prefix: "f/")
+        XCTAssertEqual(after.count, before.count + 1, "only the waiting file went up")
+        for o in before { XCTAssertEqual(after.first { $0.key == o.key }?.version, o.version, "nothing was uploaded again") }
+        XCTAssertTrue(ids.isSubset(of: try contentFileIDs()), "or sealed again")
+
+        // The link from before there were groups points at where its file shows now.
+        m.engine.reconcile()
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path),
+                       m.paths.mount.appendingPathComponent("default/synced/ssh/id_fixture").path)
+        let status = m.engine.status()
+        XCTAssertEqual(status.links.map(\.path), ["~/.ssh/id_fixture"])
+        XCTAssertEqual(status.links.map(\.target), ["default/synced/ssh/id_fixture"])
+        XCTAssertEqual(status.links.map(\.state), ["ok"])
+
+        // Groups work from here, for this Mac and one that joins.
+        _ = try m.engine.createGroup("prod", password: fixturePassword)
+        try m.rename("synced/docs/note.txt", "prod/synced/note.txt")
+        m.sync()
+        let b = mac("b")
+        _ = try b.engine.setup(storage, nil, password: fixturePassword, deviceName: "b", create: false)
+        b.sync()
+        XCTAssertEqual(try b.text("synced/ssh/id_fixture"), "FIXTURE PRIVATE KEY\n")
+        XCTAssertEqual(try b.read("remote/archive.bin"), bytes(70_000, seed: 2))
+        XCTAssertEqual(try b.names("synced/docs"), [])
+        try b.engine.unlockGroup("prod", password: fixturePassword)
+        XCTAssertEqual(try b.text("prod/synced/note.txt"), "a note\n")
+    }
+
+    /// Another Mac still on format 4 when the vault is already upgraded: only its own files upgrade.
+    func testASecondFormat4MacUpgradesAfterTheVaultDid() throws {
+        let first = try install(fixture("format4"), as: "first")
+        try first.engine.unlock(password: fixturePassword)
+        first.sync()
+        _ = try first.engine.createGroup("prod", password: fixturePassword)
+        try first.write("prod/synced/new", Data("made after the upgrade".utf8))
+        first.sync()
+
+        let second = try install(fixture("format4"), as: "second")
+        try second.engine.unlock(password: fixturePassword)
+        second.sync()
+        XCTAssertNil(second.engine.status().problem)
+        XCTAssertEqual(try Migrations.localFormat(second.paths), Migrations.current)
+        try assertFixtureContents(second)
+        XCTAssertEqual(second.engine.status().groups, [GroupInfo(name: "prod", unlocked: false)])
+        try second.engine.unlockGroup("prod", password: fixturePassword)
+        XCTAssertEqual(try second.text("prod/synced/new"), "made after the upgrade")
     }
 
     /// An index that doesn't open is no reason to stop: the upgrade steps take it as missing,

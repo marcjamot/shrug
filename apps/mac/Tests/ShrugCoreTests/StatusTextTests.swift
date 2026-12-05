@@ -6,12 +6,12 @@ final class StatusTextTests: XCTestCase {
     let home = "/Users/someone"
     let now = Date(timeIntervalSince1970: 2_000_000_000)
 
-    let ok = LinkInfo(path: "~/.kube/config", target: "synced/kube/config", state: "ok", kind: .ok)
-    let onItsWay = LinkInfo(path: "~/.netrc", target: "synced/netrc", state: "waiting for its file to arrive",
+    let ok = LinkInfo(path: "~/.kube/config", target: "default/synced/kube/config", state: "ok", kind: .ok)
+    let onItsWay = LinkInfo(path: "~/.netrc", target: "default/synced/netrc", state: "waiting for its file to arrive",
                             kind: .handling)
-    let needsYou = LinkInfo(path: "~/.npmrc", target: "synced/npmrc",
+    let needsYou = LinkInfo(path: "~/.npmrc", target: "default/synced/npmrc",
                             state: "added on another Mac: 'shrug use work' to place it", kind: .needsYou)
-    let removed = LinkInfo(path: "~/.aws/config", target: "synced/aws/config",
+    let removed = LinkInfo(path: "~/.aws/config", target: "default/synced/aws/config",
                            state: "removed on this Mac: 'shrug use work' to place it again", kind: .yourChoice)
 
     func unlocked(_ links: [LinkInfo]) -> StatusInfo {
@@ -58,7 +58,7 @@ final class StatusTextTests: XCTestCase {
 
     func testStatusShowsTheRestAsBefore() {
         var s = unlocked([ok])
-        s.problem = "1 file couldn't sync. synced/big.iso: too big"
+        s.problem = "1 file couldn't sync. default/synced/big.iso: too big"
         s.trusted = ["home", "office"]
         s.trustedHere = "home"
         s.held = "home"
@@ -69,7 +69,7 @@ final class StatusTextTests: XCTestCase {
         let lines = s.text(home: home, now: now)
         XCTAssertEqual(lines.first, "Shrug:     unlocked (screen locked: staying unlocked on home)  [Touch ID on]")
         XCTAssertEqual(Array(lines.dropFirst(4)), [
-            "Storage:   gcs shrug-test: problem: 1 file couldn't sync. synced/big.iso: too big",
+            "Storage:   gcs shrug-test: problem: 1 file couldn't sync. default/synced/big.iso: too big",
             "Disk:      ~/ShrugDisk: closed",
             "Trusted:   home (this network), office",
             "Links:     1 working",
@@ -78,6 +78,21 @@ final class StatusTextTests: XCTestCase {
             "Last:      unlocked with Touch ID",
         ])
         XCTAssertEqual(lines[1], "Folder:    ~/Shrug  (NOT mounted)")
+    }
+
+    func testStatusListsTheOtherGroupsAndWhetherEachIsUnlocked() {
+        var s = unlocked([ok])
+        XCTAssertFalse(s.text(home: home, now: now).contains { $0.hasPrefix("Groups:") }, "nothing to say with only default")
+        s.groups = [GroupInfo(name: "prod", unlocked: true), GroupInfo(name: "staging", unlocked: false)]
+        let lines = s.text(home: home, now: now)
+        XCTAssertEqual(Array(lines[4...5]), [
+            "Storage:   gcs shrug-test: up to date (checked 2 min ago)",
+            "Groups:    prod: unlocked, staging: locked",
+        ])
+        s.groups = [GroupInfo(name: "prod", unlocked: false, waiting: 1), GroupInfo(name: "old", unlocked: false, waiting: 3)]
+        XCTAssertEqual(s.text(home: home, now: now)[5],
+                       "Groups:    prod: locked (1 change waits to upload until it unlocks), "
+                       + "old: locked (3 changes wait to upload until it unlocks)")
     }
 
     func testStatusWhileLockedNamesNoLink() {
@@ -120,10 +135,10 @@ final class StatusTextTests: XCTestCase {
 
     func testShrugLinksMarksOnlyWhatNeedsYouWithBangs() {
         XCTAssertEqual([ok, onItsWay, needsYou, removed].map(\.listed), [
-            "ok  ~/.kube/config -> synced/kube/config",
-            "..  ~/.netrc -> synced/netrc: waiting for its file to arrive",
-            "!!  ~/.npmrc -> synced/npmrc: added on another Mac: 'shrug use work' to place it",
-            "--  ~/.aws/config -> synced/aws/config: removed on this Mac: 'shrug use work' to place it again",
+            "ok  ~/.kube/config -> default/synced/kube/config",
+            "..  ~/.netrc -> default/synced/netrc: waiting for its file to arrive",
+            "!!  ~/.npmrc -> default/synced/npmrc: added on another Mac: 'shrug use work' to place it",
+            "--  ~/.aws/config -> default/synced/aws/config: removed on this Mac: 'shrug use work' to place it again",
         ])
     }
 }

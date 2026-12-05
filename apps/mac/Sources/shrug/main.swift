@@ -59,7 +59,10 @@ func rawSend(_ cmd: String, _ a: [String: String] = [:]) -> IPCResponse {
 func send(_ cmd: String, _ a: [String: String] = [:]) -> IPCResponse {
     let r = rawSend(cmd, a)
     guard r.code == "password-needed", cmd != "unlock" else { return r }
-    let unlocked = rawSend("unlock", ["password": ask("Shrug password", secret: true)])
+    // With a group: the password has to unlock that group, not only Shrug.
+    var unlock = ["password": ask("Shrug password", secret: true)]
+    if let group = r.list?.first { unlock["group"] = group }
+    let unlocked = rawSend("unlock", unlock)
     guard unlocked.ok else { die(unlocked.message) }
     return rawSend(cmd, a)
 }
@@ -108,17 +111,34 @@ case .status:
     guard r.ok, let s = r.status else { die(r.message) }
     for line in s.text(home: paths.home.path) { print(line) }
 
-case .unlock(let password):
-    if password {
-        run("unlock", ["password": ask("Shrug password", secret: true)])
+case .unlock(let password, let group):
+    var a: [String: String] = group.map { ["group": $0] } ?? [:]
+    if !password {
+        let r = send("unlock", a)
+        if r.ok { print(r.message); exit(0) }
+        guard r.code == "password-needed" else { die(r.message) }
     }
-    let r = send("unlock")
-    if r.ok { print(r.message); exit(0) }
-    guard r.code == "password-needed" else { die(r.message) }
-    run("unlock", ["password": ask("Shrug password", secret: true)])
+    a["password"] = ask("Shrug password", secret: true)
+    run("unlock", a)
 
-case .lock:
-    run("lock")
+case .lock(let group):
+    run("lock", group.map { ["group": $0] } ?? [:])
+
+case .group(.list):
+    run("group")
+
+case .group(.create(let name)):
+    // The Shrug password wraps the new group's key. Asked once the name is known to be fine.
+    var a = ["do": "create", "name": name]
+    var r = rawSend("group", a)
+    if r.code == "password-needed" {
+        a["password"] = ask("Shrug password", secret: true)
+        r = rawSend("group", a)
+    }
+    run(r)
+
+case .group(.delete(let name)):
+    run("group", ["do": "delete", "name": name])
 
 case .setup(let given):
     var a: [String: String] = [:]
@@ -173,10 +193,11 @@ case .setup(let given):
     }
     runAgreeing("use", ["name": profile])
 
-case .add(let path, let target, let folder):
+case .add(let path, let target, let folder, let group):
     var a = ["path": absolute(path)]
     if let target { a["target"] = target }
     if let folder { a["class"] = folder }
+    if let group { a["group"] = group }
     runAgreeing("add", a)
 
 case .remove(let path):

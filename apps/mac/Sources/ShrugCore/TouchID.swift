@@ -34,6 +34,11 @@ public protocol TouchIDKeyStore {
     /// answered, or cancels the prompt after `timeout` seconds. Throws a TouchIDError.
     func unlock(reason: String, timeout: TimeInterval) throws -> Data
     func remove()
+    /// Another copy kept beside this one under `tag`, with its own fingerprint prompt: a
+    /// group's. The tag is all that tells the copies apart, and says nothing by itself.
+    func copy(_ tag: String) -> TouchIDKeyStore
+    /// Removes every such copy whose tag isn't in `tags`.
+    func removeCopies(except tags: Set<String>)
 }
 
 /// Keeps a copy of the vault keys that only this Mac's Secure Enclave can open, and only
@@ -158,6 +163,23 @@ public struct TouchIDStore: TouchIDKeyStore {
 
     public func remove() {
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// touchid.json keeps its copies beside it, as touchid.<tag>.json.
+    public func copy(_ tag: String) -> TouchIDKeyStore {
+        TouchIDStore(url: url.deletingPathExtension().appendingPathExtension(tag).appendingPathExtension("json"), boot: boot)
+    }
+
+    public func removeCopies(except tags: Set<String>) {
+        let dir = url.deletingLastPathComponent()
+        let head = url.deletingPathExtension().lastPathComponent + "."
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        where name.hasPrefix(head) && name.hasSuffix(".json") && name != url.lastPathComponent {
+            let tag = String(name.dropFirst(head.count).dropLast(5))
+            if !tag.isEmpty, !tag.contains("."), !tags.contains(tag) {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
     }
 }
 

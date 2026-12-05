@@ -41,7 +41,7 @@ final class HostileStorageTests: ShrugTestCase {
         b.sync()
         XCTAssertEqual(try a.text("synced/token"), "v2-current")
         XCTAssertEqual(try b.text("synced/token"), "v2-current")
-        XCTAssertTrue(a.engine.status().notices.contains { $0.contains("older synced/token") })
+        XCTAssertTrue(a.engine.status().notices.contains { $0.contains("older default/synced/token") })
         let c = mac("c")
         _ = try c.engine.setup(storage, nil, password: password, deviceName: "c", create: false)
         c.sync()
@@ -81,7 +81,7 @@ final class HostileStorageTests: ShrugTestCase {
         let notices = b.engine.status().notices
         for path in ["synced/token", "remote/r"] {
             // Not "kept this Mac's", which comes from checking a download: this one never started.
-            XCTAssertTrue(notices.contains { $0.contains("copy of \(path) is damaged") && $0.hasSuffix("Shrug won't use it") },
+            XCTAssertTrue(notices.contains { $0.contains("copy of default/\(path) is damaged") && $0.hasSuffix("Shrug won't use it") },
                           path)
         }
     }
@@ -160,7 +160,7 @@ final class HostileStorageTests: ShrugTestCase {
         guard case .failure = b.fs.read(try b.lookup("remote/r"), offset: 0, count: 100, b.ctx) else {
             return XCTFail("B must not show the older content")
         }
-        XCTAssertTrue(b.engine.status().notices.contains { $0.contains("older remote/r") })
+        XCTAssertTrue(b.engine.status().notices.contains { $0.contains("older default/remote/r") })
     }
 
     func testAnOlderProfileIsRefused() throws {

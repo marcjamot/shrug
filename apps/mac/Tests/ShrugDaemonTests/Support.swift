@@ -144,6 +144,10 @@ final class FakeDisk: DiskImage, @unchecked Sendable {
 
 /// One Mac: an engine with its own home folder, laid out like a real one (~/.shrug, ~/Shrug),
 /// driven through the virtual folder directly (no mount).
+///
+/// Paths are given as the store keeps them (see GroupPath): "synced/x" is the default group's,
+/// which the folder shows as default/synced/x, and "prod/synced/x" is the group prod's.
+/// `lookup` walks the folder the way it shows.
 final class Mac {
     let engine: Engine
     let paths: ShrugPaths
@@ -176,7 +180,7 @@ final class Mac {
 
     func lookup(_ path: String) throws -> UInt64 {
         var id = fs.rootID
-        for part in path.split(separator: "/") { id = try fs.lookup(id, String(part)).get() }
+        for part in GroupPath.shown(path).split(separator: "/") { id = try fs.lookup(id, String(part)).get() }
         return id
     }
 
@@ -197,9 +201,9 @@ final class Mac {
     func mkdirs(_ path: String) throws {
         var dir = ""
         for part in path.split(separator: "/").map(String.init) {
-            let parent = try lookup(dir)
+            let parent = dir
             dir = dir.isEmpty ? part : dir + "/" + part
-            if case .failure = fs.lookup(parent, part) { _ = try fs.mkdir(parent, part, mode: 0o700, ctx).get() }
+            if (try? lookup(dir)) == nil { _ = try fs.mkdir(try lookup(parent), part, mode: 0o700, ctx).get() }
         }
     }
 

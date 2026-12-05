@@ -8,7 +8,7 @@ final class StatusMenuTests: XCTestCase {
     let syncProblem = "1 file couldn't sync. synced/big.iso: it is larger than the 5 GB limit"
 
     func link(_ path: String, _ kind: LinkInfo.Kind, _ state: String? = nil) -> LinkInfo {
-        LinkInfo(path: path, target: "synced/x", state: state ?? (kind == .ok ? "ok" : "\(kind)"), kind: kind)
+        LinkInfo(path: path, target: "default/synced/x", state: state ?? (kind == .ok ? "ok" : "\(kind)"), kind: kind)
     }
 
     /// Set up, unlocked, mounted, up to date, nothing wrong.
@@ -137,6 +137,35 @@ final class StatusMenuTests: XCTestCase {
             .action("Open Shrug Folder", .openFolder),
             .action("Open ShrugDisk", .openDisk),
         ])
+    }
+
+    func testTheMenuListsEachGroupWithAClickToLockOrUnlockIt() {
+        var s = unlocked()
+        s.groups = [GroupInfo(name: "prod", unlocked: true), GroupInfo(name: "staging", unlocked: false, waiting: 2)]
+        let menu = StatusMenu(s)
+        XCTAssertEqual(menu.count, 0, "a locked group needs nothing from you")
+        XCTAssertEqual(menu.lines, [
+            .info("Shrug: unlocked"),
+            .info("Up to date"),
+            .info("Profile: work"),
+            .separator,
+            .info("Groups:"),
+            .action("  prod: unlocked (click to lock)", .lockGroup("prod")),
+            .action("  staging: locked (click to unlock)", .unlockGroup("staging")),
+            .separator,
+            .action("Lock Now", .lock),
+            .action("Trust This Network…", .trustNetwork),
+            .action("Open Shrug Folder", .openFolder),
+            .action("Open ShrugDisk", .openDisk),
+        ])
+        s.groups = []
+        XCTAssertFalse(StatusMenu(s).lines.contains(.info("Groups:")))
+    }
+
+    func testTheMenuWhileLockedNamesNoGroup() {
+        var s = locked()
+        s.groups = nil
+        XCTAssertFalse(StatusMenu(s).lines.contains(.info("Groups:")))
     }
 
     func testTheMenuWithOneOfEverythingPutsWhatNeedsYouFirst() {

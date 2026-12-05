@@ -314,7 +314,7 @@ final class DiskTests: ShrugTestCase {
         a.engine.disk.settle()
         a.disk.files = ["project"]
         let asked = expectation(description: "asked")
-        a.engine.askPassword = { [password] why, done in
+        a.engine.askPassword = { [password] why, _, done in
             XCTAssertEqual(why, "~/ShrugDisk was open when you left")
             try? a.engine.unlock(password: password)
             done()

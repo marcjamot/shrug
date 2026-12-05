@@ -22,6 +22,89 @@ final class IPCTests: ShrugTestCase {
         return UnixSocket.readLine(fd, limit: 1 << 20).flatMap { try? JSONFile.decode(IPCResponse.self, from: $0) }
     }
 
+    /// Every command a second time, right after the first: it does nothing more, and what it
+    /// says is either the same or that there is nothing left to do. Nothing is asked twice.
+    func testEveryCommandCanBeRunTwiceInARow() throws {
+        let touch = FakeTouchID()
+        let network = FakeNetwork(TrustedNetworkTests.home)
+        let a = mac("a", touchID: touch, network: network.watch)
+        _ = try a.engine.setup(storage, nil, password: password, deviceName: "a", create: true)
+        func run(_ cmd: String, _ args: [String: String] = [:]) -> IPCResponse { a.engine.handle(IPCRequest(cmd, args)) }
+        /// The messages of two runs, and that the second left the Mac's state as the first did.
+        func twice(_ cmd: String, _ args: [String: String] = [:], file: StaticString = #filePath, line: UInt = #line) -> [String] {
+            let first = run(cmd, args)
+            let after = snapshot()
+            let second = run(cmd, args)
+            XCTAssertEqual(snapshot(), after, "\(cmd) changed something the second time", file: file, line: line)
+            return [(first.ok ? "" : "error: ") + first.message, (second.ok ? "" : "error: ") + second.message]
+        }
+        /// What a command could change: the lock, the profile, the links, the groups, the
+        /// trusted networks, the notices and the files. (Not what moves by itself: uploads, free space.)
+        func snapshot() -> String {
+            let s = a.engine.status()
+            let files: [String] = a.engine.store.map { $0.all().filter { $0.1.kind != .deleted }.map(\.0).sorted() } ?? []
+            let links: [String] = s.links.map { "\($0.path) -> \($0.target): \($0.state)" }
+            let groups: [String] = (s.groups ?? []).map { "\($0.name) \($0.unlocked)" }
+            var lines: [String] = ["unlocked \(s.unlocked)", "profile \(s.profile ?? "-")"]
+            lines.append("links " + links.joined(separator: ", "))
+            lines.append("groups " + groups.joined(separator: ", "))
+            lines.append("trusted " + (s.trusted ?? []).joined(separator: ", "))
+            lines.append("notices " + s.notices.joined(separator: " | "))
+            lines.append("files " + files.joined(separator: ", "))
+            return lines.joined(separator: "\n")
+        }
+
+        XCTAssertEqual(twice("use", ["name": "work"]), ["Created profile 'work'; this Mac follows it.", "This Mac follows 'work'."])
+        XCTAssertEqual(twice("group", ["do": "create", "name": "prod", "password": password]), [
+            "Made the group 'prod', unlocked. Its folder is \(a.paths.contract(a.paths.mount))/prod.",
+            "error: There is already a group called 'prod'",
+        ])
+        XCTAssertEqual(run("group", ["do": "create", "name": "prod"]).message, "There is already a group called 'prod'",
+                       "said without asking for the password")
+        XCTAssertEqual(twice("lock", ["group": "prod"]), ["Locked prod", "prod is already locked"])
+        XCTAssertEqual(twice("unlock", ["group": "prod"]), ["Unlocked prod", "Unlocked prod"])
+        XCTAssertEqual(touch.prompts.count, 1, "the second unlock had nothing to ask")
+
+        try a.putHome(".npmrc", "token")
+        try a.putHome(".aws/credentials", "key")
+        let npmrc = a.home(".npmrc").path
+        XCTAssertEqual(twice("add", ["path": npmrc]), [
+            "linked    ~/.npmrc -> default/synced/npmrc", "linked    ~/.npmrc -> default/synced/npmrc",
+        ])
+        XCTAssertEqual(try a.text("synced/npmrc"), "token", "the file is still the one that moved in")
+        XCTAssertEqual(twice("add", ["path": a.home(".aws/credentials").path, "group": "prod"]), [
+            "linked    ~/.aws/credentials -> prod/synced/aws/credentials",
+            "linked    ~/.aws/credentials -> prod/synced/aws/credentials",
+        ])
+        XCTAssertEqual(try a.text("prod/synced/aws/credentials"), "key")
+        XCTAssertEqual(twice("links").count, 2)
+        let removed = twice("remove", ["path": npmrc])
+        XCTAssertEqual(removed[0], removed[1])
+        XCTAssertTrue(removed[0].hasPrefix("Removed the link at ~/.npmrc on this Mac only"), removed[0])
+
+        XCTAssertEqual(twice("trust", ["name": "home", "password": password])[1], "Trusting this network as 'home'")
+        XCTAssertEqual(a.engine.status().trusted, ["home"])
+        XCTAssertEqual(twice("untrust", ["name": "home"])[1], "error: No network is trusted")
+        a.engine.notify("a notice")
+        XCTAssertEqual(twice("notices", ["clear": "1"]), ["Cleared 1 notice:\n  a notice", "No notices to clear."])
+        XCTAssertEqual(twice("status").count, 2)
+        XCTAssertEqual(twice("group"), Array(repeating: "default  unlocked (opens with Shrug)\nprod     unlocked", count: 2))
+
+        try a.remove("prod/synced/aws/credentials")
+        XCTAssertEqual(try a.names("prod/synced"), [], "the folder the link made went with its last file")
+        XCTAssertEqual(twice("group", ["do": "delete", "name": "prod"]), [
+            "Deleted the group 'prod'.", "error: There is no group called 'prod' ('shrug group' lists them)",
+        ])
+        XCTAssertEqual(twice("unlock"), ["Unlocked", "Unlocked"])
+        XCTAssertEqual(twice("lock"), ["Locked", "Locked"])
+        XCTAssertEqual(twice("lock", ["group": "prod"])[1], "Shrug is locked, and every group with it")
+        XCTAssertEqual(twice("unlock", ["password": password]), ["Unlocked", "Unlocked"])
+        let config = String(decoding: try JSONFile.encode(storage), as: UTF8.self)
+        XCTAssertEqual(twice("setup", ["storage": config, "password": password, "device": "a", "create": "1"]),
+                       Array(repeating: "error: This Mac is already set up", count: 2))
+        XCTAssertEqual(try a.text("synced/npmrc"), "token", "and nothing of it was touched")
+    }
+
     func testStatusWhileLockedNamesNothing() throws {
         let (a, _) = try twoMacsFollowing()
         try a.putHome(".kube/config", "x")
@@ -51,8 +134,8 @@ final class IPCTests: ShrugTestCase {
             let r = try IPCClient.send(IPCRequest("links"), socket: socket)
             XCTAssertTrue(r.ok, r.message)
             XCTAssertEqual(r.message, """
-            ok  ~/.kube/config -> synced/kube/config
-            !!  ~/.npmrc -> synced/npmrc: a folder is in the way
+            ok  ~/.kube/config -> default/synced/kube/config
+            !!  ~/.npmrc -> default/synced/npmrc: a folder is in the way
             """)
             // Locked, it names nothing: the command line asks for the password first.
             a.engine.lockNow("test")
@@ -83,7 +166,7 @@ final class IPCTests: ShrugTestCase {
             let asked = try IPCClient.send(IPCRequest("use", ["name": "work"]), socket: socket)
             XCTAssertEqual(asked.code, "confirm-links")
             XCTAssertEqual(asked.list, ["~/.kube/config"])
-            XCTAssertEqual(asked.message, "~/.kube/config -> synced/kube/config")
+            XCTAssertEqual(asked.message, "~/.kube/config -> default/synced/kube/config")
             let agreed = try IPCClient.send(IPCRequest("use", ["name": "work", "approve": #"["~/.kube/config"]"#]),
                                             socket: socket)
             XCTAssertTrue(agreed.ok, agreed.message)

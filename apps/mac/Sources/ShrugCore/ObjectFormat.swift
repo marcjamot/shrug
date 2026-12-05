@@ -132,15 +132,29 @@ public enum ObjectFormat {
     /// Reads and checks a whole object, such as a download: its header must open under
     /// `objectKey` and name the path that key belongs to, and a file's content must be exactly
     /// the content that header describes, every chunk intact.
-    public static func verifiedHeader(of url: URL, keys: VaultKeys, objectKey: String) throws -> ObjectHeader {
+    ///
+    /// `content` is the key that seals the file's content: the vault key, or its group's.
+    /// Without it (the group is locked) the chunks can't be opened here: the content must
+    /// still carry the file id the header names and be exactly as long as it says, and each
+    /// chunk is checked when it is read, as a remote/ file's always is.
+    public static func verifiedHeader(of url: URL, keys: VaultKeys, objectKey: String,
+                                      content key: SymmetricKey?) throws -> ObjectHeader {
         let h = try readHeader(of: url, keys: keys, objectKey: objectKey)
         guard keys.objectKey(h.path) == objectKey else { throw ShrugError("An object claims another file's name") }
         guard h.kind == .file else { return h }
-        let content = try EncryptedFile(url: url, master: keys.master, writable: false, base: contentOffset)
-        guard content.matches(fileID: h.fileID, size: h.size) else {
-            throw ShrugError("An object's content doesn't match its header (damaged, or changed by the storage)")
+        let mismatch = ShrugError("An object's content doesn't match its header (damaged, or changed by the storage)")
+        guard let key else {
+            guard EncryptedFile.matches(url: url, base: contentOffset, fileID: h.fileID, size: h.size) else { throw mismatch }
+            return h
         }
+        let content = try EncryptedFile(url: url, master: key, writable: false, base: contentOffset)
+        guard content.matches(fileID: h.fileID, size: h.size) else { throw mismatch }
         try content.verify()
         return h
+    }
+
+    /// The same, for an object in the default group, whose content the vault key seals.
+    public static func verifiedHeader(of url: URL, keys: VaultKeys, objectKey: String) throws -> ObjectHeader {
+        try verifiedHeader(of: url, keys: keys, objectKey: objectKey, content: keys.master)
     }
 }
