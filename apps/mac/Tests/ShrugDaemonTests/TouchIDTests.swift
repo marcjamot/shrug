@@ -85,7 +85,9 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         try answer()
         guard let secret else { throw TouchIDError.invalidated }
         var plain = Data(count: secret.count)
-        plain.withUnsafeMutableBytes { out in for (i, b) in secret.enumerated() { out[i] = b ^ Masked.mask } }
+        plain.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
+            for (i, b) in secret.enumerated() { out[i] = b ^ Masked.mask }
+        }
         return plain
     }
 
