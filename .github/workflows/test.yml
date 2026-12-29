@@ -12,7 +12,7 @@ jobs:
   mac:
     # scripts/e2e-test.sh and scripts/upgrade-test.sh mount ~/Shrug, which needs network volume
     # access granted on a real Mac: run those locally.
-    runs-on: macos-15
+    runs-on: xcode-27
     defaults:
       run:
         working-directory: apps/mac
@@ -40,7 +40,7 @@ jobs:
 
   thread-sanitizer:
     # The engine, the NFS server and the socket all run on many threads.
-    runs-on: macos-15
+    runs-on: xcode-27
     defaults:
       run:
         working-directory: apps/mac

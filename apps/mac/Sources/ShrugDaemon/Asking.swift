@@ -414,7 +414,7 @@ final class Asking {
 
     /// A program reads a file of a locked group through ~/Shrug. Nil: refused.
     func read(_ path: String) -> Permit? {
-        let locks = state.withLock { locks }
+        let locks = state.withLock { self.locks }
         // Looked at after `locks`: a lock from here on ends the request.
         guard engine.isUnlocked, let group = GroupPath.group(of: path) else { return nil }
         return fromFolder {
@@ -431,7 +431,7 @@ final class Asking {
     /// for both. Whether there is such a file is then only known afterwards.
     func secret(_ path: String, for caller: Caller, shownAs asker: String, program: String? = nil, use: AccessUse,
                 withdrawn: @escaping () -> Bool = { false }) throws -> Approval {
-        let locks = state.withLock { locks }
+        let locks = state.withLock { self.locks }
         let asker = Engine.shown(asker)
         let group = GroupPath.group(of: path)
         if !engine.isUnlocked, group.map(fingerprintOpens) != true {
