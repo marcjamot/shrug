@@ -138,6 +138,56 @@ final class SSHPassphraseTests: ShrugTestCase {
     }
 
     /// Working out the key from a passphrase is slow, here more than a minute.
+    /// ssh first opened the file through its link in ~/.ssh, and the owner chose "Open briefly".
+    func testTypingThePassphraseMayTakeLongerThanTheFileIsBrieflyOpen() throws {
+        let (a, _, window) = try macWithKey("passphrase") { $0.proof == .passphrase ? nil : .allow(.briefly, .fingerprint) }
+        func runOut() {
+            time.advance(Access.brief + 1)
+            XCTAssertTrue(eventually { a.engine.status().open?.isEmpty != false }, "the file is no longer open")
+            usleep(300_000)
+            XCTAssertTrue(window.isShowing, "it stays until it's answered")
+        }
+        func endInTheMenu() { for key in a.engine.status().open ?? [] { a.engine.endAccess(key.id) } }
+        let ends: [(String, () throws -> Void)] = [
+            ("the menu, right before that time", {
+                endInTheMenu()
+                self.time.advance(Access.brief + 1)
+            }),
+            ("the menu after that time, for the file unlocked meanwhile", {
+                _ = try a.engine.unlockFile(self.deploy, password: self.password)
+                self.time.advance(Access.brief + 1)
+                endInTheMenu()
+            }),
+            ("the file locks", { _ = try a.engine.lockFile(self.deploy) }),
+            ("the file locks after that time", {
+                runOut()
+                _ = try a.engine.lockFile(self.deploy)
+            }),
+            ("the group locks after that time", {
+                runOut()
+                _ = try a.engine.lockGroup("prod")
+            }),
+            ("an answer after that time", {
+                runOut()
+                window.answer(.passphrase(self.passphrase))
+            }),
+        ]
+        for (what, end) in ends {
+            XCTAssertEqual(try a.read(deploy), try sshFixture("passphrase"), what)
+            let request = AskingTests.Running { try self.sign(a) }
+            XCTAssertTrue(eventually { window.isShowing }, what)
+            XCTAssertEqual(window.questions.last?.proof, .passphrase, what)
+            try end()
+            XCTAssertEqual(try request.value() != nil, what.hasPrefix("an answer"), what)
+            XCTAssertFalse(window.isShowing, what)
+            time.advance(Asking.cooldown + 1)
+        }
+        // The next one needs an approval of its own.
+        window.answering { _ in .deny }
+        XCTAssertNil(try sign(a))
+        XCTAssertEqual(window.questions.last?.proof, .fingerprint)
+    }
+
     func testNothingWaitsForAPassphraseThatIsBeingTried() throws {
         let (a, _, window) = try macWithKey { self.given($0) }
         try put(sshFixture("passphrase_slow"), a, mine)

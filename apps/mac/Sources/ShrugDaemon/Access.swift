@@ -41,7 +41,7 @@ enum AccessUse {
 enum Permit { case group, file(FileKey?) }
 
 /// A permit, and whether what gave it still stands: since then nothing that covers the file was locked
-/// or taken back, and no approval ran out. Asked last, right before a program gets anything.
+/// or taken back, and no approval ran out (but see `Asking.approval`). Asked last, right before a program gets anything.
 struct Approval {
     let permit: Permit
     let stands: () -> Bool
@@ -87,6 +87,14 @@ final class Access {
         lock.lock()
         defer { lock.unlock() }
         return grants.contains { $0.path == path && $0.covers(caller, use) } ? .file(keys[path]) : nil
+    }
+
+    /// When what covers it runs out by itself. Nil: it doesn't, or nothing does.
+    func end(_ path: String, for caller: Caller?, use: AccessUse) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        let ends = grants.filter { $0.path == path && $0.covers(caller, use) }.map(\.until)
+        return ends.contains(nil) ? nil : ends.compactMap { $0 }.max()
     }
 
     /// Whether every program can read the file until it's locked.
@@ -166,7 +174,7 @@ final class Access {
 
     /// Ends one entry of the list, and returns the path it was for.
     func revoke(_ id: Int) -> String? {
-        let path = remove { $0.id == id }.first?.path
+        let path = remove(ownerLocked: true) { $0.id == id }.first?.path
         if let path { engine.agent.locked { $0 == path } }
         return path
     }

@@ -447,7 +447,16 @@ final class Asking {
     private func approval(for request: Request) throws -> Approval {
         let isGiven = { [self] in given(request) != nil }
         return try answered(request, isGiven: isGiven, {
-            given(request).map { Approval(permit: $0) { [self] in !hasLocked(since: request) && isGiven() } }
+            // Typing a passphrase can take longer than "Open briefly" lasts. A signature that began in that
+            // time may finish after it, unless the owner ended it early or locks something meanwhile, as for "Once".
+            let stamp = engine.access.locks
+            let end = request.use.isSigning ? engine.access.end(request.path, for: request.caller, use: request.use) : nil
+            return given(request).map {
+                Approval(permit: $0) { [self] in
+                    !hasLocked(since: request)
+                        && (isGiven() || end.map { $0 <= engine.clock.now() } == true && engine.access.locks == stamp)
+                }
+            }
         }, { try ask(request, until: $0) })
     }
 
