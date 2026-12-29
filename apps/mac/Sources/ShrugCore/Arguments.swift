@@ -27,6 +27,8 @@ public enum ShrugCommand: Equatable, Sendable {
     case notices(clear: Bool)
     /// Say whether Shrug opens at login, or turn that on or off.
     case login(on: Bool?)
+    /// Say whether ssh uses the SSH keys in Shrug, or turn that on or off.
+    case ssh(on: Bool?)
     case quit
 
     /// What `shrug group` does.
@@ -39,11 +41,13 @@ public enum ShrugCommand: Equatable, Sendable {
     /// setup's options. What isn't given is asked for, or has a default.
     public struct Setup: Equatable, Sendable {
         public var storage, bucket, path, region, device, profile: String?
+        public var ssh: Bool?
 
         public init(storage: String? = nil, bucket: String? = nil, path: String? = nil, region: String? = nil,
-                    device: String? = nil, profile: String? = nil) {
+                    device: String? = nil, profile: String? = nil, ssh: Bool? = nil) {
             (self.storage, self.bucket, self.path) = (storage, bucket, path)
             (self.region, self.device, self.profile) = (region, device, profile)
+            self.ssh = ssh
         }
     }
 }
@@ -92,7 +96,7 @@ public enum Arguments {
         "run": Takes(options: ["--env": true]), // read by `readRun`
         "group": Takes(words: ["list|create|delete", "name"]),
         "setup": Takes(options: Dictionary(uniqueKeysWithValues: ["--storage", "--bucket", "--path", "--region",
-                                                                  "--device", "--profile"].map { ($0, true) })),
+                                                                  "--device", "--profile", "--ssh"].map { ($0, true) })),
         "add": Takes(options: ["--local": false, "--remote": false, "--group": true], words: ["path", "where"], required: 1),
         "remove": Takes(words: ["path"], required: 1),
         "links": Takes(),
@@ -101,6 +105,7 @@ public enum Arguments {
         "untrust": Takes(words: ["name"]),
         "notices": Takes(words: ["clear"]),
         "login": Takes(words: ["on|off"]),
+        "ssh": Takes(words: ["on|off"]),
         "quit": Takes(),
     ]
 
@@ -113,7 +118,8 @@ public enum Arguments {
               setup                    Set up this Mac (./setup runs this). Asks for what isn't given:
                                        --storage gcs|folder, --bucket <name> (gcs) or --path <folder>,
                                        --profile <name>. Also --device <name> (default: this Mac's
-                                       name) and --region <region> (gcs, if Google asks for one)
+                                       name), --region <region> (gcs, if Google asks for one) and
+                                       --ssh on|off (see ssh; if not given, setup asks at the end)
             """),
         ("unlock", """
               unlock [<group>|<file>]  Unlock (Touch ID, or the Shrug password). The first unlock after
@@ -176,6 +182,10 @@ public enum Arguments {
         ("login", """
               login [on|off]           Open Shrug when you log in to this Mac (on), or not (off). Without
                                        either, say which it does
+            """),
+        ("ssh", """
+              ssh [on|off]             Make ssh and git use the SSH keys in Shrug (on) or stop using them
+                                       (off), by editing ~/.ssh/config. With neither, show which it is
             """),
         ("quit", """
               quit                     Lock, eject ~/ShrugDisk, unmount ~/Shrug and quit, as the menu's Quit
@@ -249,9 +259,12 @@ public enum Arguments {
             default: return .failure(ArgumentError("group takes list, create or delete, not '\(first ?? "")'"))
             }
         case "setup":
+            if let ssh = given["--ssh"], ssh != "on", ssh != "off" {
+                return .failure(ArgumentError("--ssh takes on or off, not '\(ssh)'"))
+            }
             return .success(.setup(.init(storage: given["--storage"], bucket: given["--bucket"], path: given["--path"],
                                          region: given["--region"], device: given["--device"],
-                                         profile: given["--profile"])))
+                                         profile: given["--profile"], ssh: given["--ssh"].map { $0 == "on" })))
         case "add":
             let folder = given["--local"] != nil ? "local" : given["--remote"] != nil ? "remote" : nil
             return .success(.add(path: words[0], target: words.count > 1 ? words[1] : nil, folder: folder,
@@ -265,11 +278,12 @@ public enum Arguments {
                 return .failure(ArgumentError("notices takes only clear, not '\(first ?? "")'"))
             }
             return .success(.notices(clear: first != nil))
-        case "login":
+        case "login", "ssh":
             guard first == nil || first == "on" || first == "off" else {
-                return .failure(ArgumentError("login takes on or off, not '\(first ?? "")'"))
+                return .failure(ArgumentError("\(name) takes on or off, not '\(first ?? "")'"))
             }
-            return .success(.login(on: first.map { $0 == "on" }))
+            let on = first.map { $0 == "on" }
+            return .success(name == "login" ? .login(on: on) : .ssh(on: on))
         case "quit": return .success(.quit)
         default: return .success(.untrust(name: first)) // the last command left
         }

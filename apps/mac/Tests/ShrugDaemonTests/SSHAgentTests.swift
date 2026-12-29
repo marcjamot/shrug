@@ -194,9 +194,9 @@ final class SSHAgentTests: ShrugTestCase {
         }
         a.engine.agent.tick()
         XCTAssertEqual(a.engine.status().notices, ["~/.ssh/far", "~/.ssh/server"].map {
-            "\($0) is a link to an SSH key in prod. ssh opens that file before it asks Shrug's SSH agent, so you're asked "
-                + "about the file first. To sign in without the key leaving Shrug, run 'shrug remove \($0)' and point ssh "
-                + "at ~/.shrug/agent.sock (see the README)."
+            "\($0) is a link to an SSH key in prod. ssh opens that file before it asks Shrug's SSH agent, so Shrug asks "
+                + "you about the file first. To sign in without the key leaving Shrug, run 'shrug remove \($0)' and 'shrug ssh "
+                + "on'."
         })
         _ = a.engine.clearNotices()
         a.sync()

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import ShrugCore
 
-// shrug: the command line for Shrug. Every command is answered by the running Shrug app.
+// shrug: the command line for Shrug. Every command but ssh is answered by the running Shrug app.
 
 func die(_ message: String) -> Never {
     fputs("shrug: \(message)\n", stderr)
@@ -106,9 +106,10 @@ func program(_ command: String) -> String? {
 
 func run(_ cmd: String, _ a: [String: String] = [:]) -> Never { run(send(cmd, a)) }
 
-func run(_ r: IPCResponse) -> Never {
+func run(_ r: IPCResponse, then: () -> Void = {}) -> Never {
     if r.ok {
         if !r.message.isEmpty { print(r.message) }
+        then()
         exit(0)
     }
     die(r.message)
@@ -121,9 +122,9 @@ func defaultDeviceName() -> String {
 
 /// Runs a command that may first ask which links from another Mac to place here. A file or
 /// link of this Mac's in the way of one you agree to moves aside to <path>.old.
-func runAgreeing(_ cmd: String, _ a: [String: String]) -> Never {
+func runAgreeing(_ cmd: String, _ a: [String: String], then: () -> Void = {}) -> Never {
     let r = send(cmd, a)
-    guard r.code == "confirm-links" else { run(r) }
+    guard r.code == "confirm-links" else { run(r, then: then) }
     print("The profile links these on this Mac, and they aren't here yet:")
     for line in r.message.split(separator: "\n") { print("  \(line)") }
     print("A file or link this Mac already has at one of them is kept, renamed to end in .old.")
@@ -139,7 +140,29 @@ func runAgreeing(_ cmd: String, _ a: [String: String]) -> Never {
     }
     var request = a
     if let json = try? JSONFile.encode(approved) { request["approve"] = String(decoding: json, as: UTF8.self) }
-    run(send(cmd, request))
+    run(send(cmd, request), then: then)
+}
+
+/// The end of setup: turns ssh's use of Shrug's keys on or off as `wanted`, else asks, if
+/// someone is there to answer and it's off.
+func setUpSSH(_ wanted: Bool?) {
+    let config = SSHConfig(paths: paths)
+    do {
+        var on = wanted
+        if on == nil, interactive, try !config.isOn() {
+            print("ssh and git can use the SSH keys in Shrug. You can change your answer later with 'shrug ssh on' or 'shrug ssh off'.")
+            while on == nil {
+                switch ask("Let ssh and git use the SSH keys in Shrug? (y/n)", default: "n") {
+                case "y", "Y", "yes": on = true
+                case "n", "N", "no": return
+                default: print("Type y or n.")
+                }
+            }
+        }
+        if let on { print(try config.turn(on)) }
+    } catch {
+        fputs("shrug: \(error)\n", stderr) // the rest of setup is done
+    }
 }
 
 switch command {
@@ -252,7 +275,7 @@ case .setup(let given):
         print("Profiles: \(names.joined(separator: ", "))")
         profile = ask("Profile to follow (a new name creates one)", default: names[0])
     }
-    runAgreeing("use", ["name": profile])
+    runAgreeing("use", ["name": profile]) { setUpSSH(given.ssh) }
 
 case .add(let path, let target, let folder, let group):
     var a = ["path": absolute(path)]
@@ -287,6 +310,15 @@ case .notices(let clear):
 
 case .login(let on):
     run("login", on.map { ["set": $0 ? "on" : "off"] } ?? [:])
+
+case .ssh(let on):
+    // Without a request, so that it works while Shrug is locked or not running.
+    do {
+        let config = SSHConfig(paths: paths)
+        print(try on.map(config.turn) ?? config.state())
+    } catch {
+        die("\(error)")
+    }
 
 case .quit:
     // Waits for the process that answers to end, so that afterwards no Shrug is running.

@@ -55,15 +55,16 @@ public enum JSONFile {
         try writeAtomically(data, to: url)
     }
 
-    /// Replaces `url` with `data` in one step, owner-only. The data reaches the disk before the
-    /// rename, so after a crash the file is either the old version or the new one, never a mix.
-    public static func writeAtomically(_ data: Data, to url: URL) throws {
+    /// Replaces `url` with `data` in one step, owner-only unless `mode` says otherwise. The data
+    /// reaches the disk before the rename, so after a crash the file is either the old version or
+    /// the new one, never a mix.
+    public static func writeAtomically(_ data: Data, to url: URL, mode: mode_t = 0o600) throws {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else { throw ShrugError("Could not write \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
-        var written = Descriptor.writeAll(fd, data) && fcntl(fd, F_FULLFSYNC) == 0
+        var written = fchmod(fd, mode) == 0 && Descriptor.writeAll(fd, data) && fcntl(fd, F_FULLFSYNC) == 0
         close(fd)
         if written { written = rename(tmp.path, url.path) == 0 }
         guard written else {

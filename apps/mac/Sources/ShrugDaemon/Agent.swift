@@ -411,10 +411,9 @@ final class Agent {
         guard let group = GroupPath.group(of: path),
               let place = state.recorded.filter({ $0.value == path }).keys.min() else { return false }
         let link = Engine.shown(place, limit: .max)
-        let socket = engine.paths.contract(URL(fileURLWithPath: engine.paths.agentSocket))
         engine.notify("\(link) is a link to an SSH key in \(group). ssh opens that file before it asks Shrug's SSH agent, "
-            + "so you're asked about the file first. To sign in without the key leaving Shrug, run 'shrug remove \(typed(link))' "
-            + "and point ssh at \(socket) (see the README).")
+            + "so Shrug asks you about the file first. To sign in without the key leaving Shrug, run 'shrug remove \(typed(link))' "
+            + "and 'shrug ssh on'.")
         return true
     }
 

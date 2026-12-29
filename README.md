@@ -70,14 +70,15 @@ If the group is unlocked, `shrug lock` with a file locks the whole group.
 
 ### SSH keys
 
-Shrug has an SSH agent, which signs in for ssh and git without giving them the key. To use it, add this to `~/.ssh/config` (Shrug never edits that file):
+Shrug has an SSH agent, which signs in for ssh and git without giving them the key. To use it, run `shrug ssh on`, or say yes when setup asks on a new Mac. This adds these lines to the end of `~/.ssh/config`; `shrug ssh off` removes them:
 
 ```
+# SSH keys come from Shrug
 Host *
-    IdentityAgent ~/.shrug/agent.sock
+  IdentityAgent ~/.shrug/agent.sock
 ```
 
-Or set it in your shell's profile: `export SSH_AUTH_SOCK=~/.shrug/agent.sock`.
+If you'd rather leave that file alone, set the agent in your shell's profile instead: `export SSH_AUTH_SOCK=~/.shrug/agent.sock`.
 
 The agent offers the private keys that are directly in a group's `synced/ssh`, `local/ssh` or `remote/ssh` folder. A key in `remote/ssh` is fetched when it's used, so that needs a connection. The agent learns about a locked group's keys the first time you unlock that group on this Mac. It learns keys you add later the next time you unlock it. After that it offers them while the group is locked too, and asks you when one is used. *Once* and *This terminal* then allow signing only, not reading the key.
 

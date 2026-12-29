@@ -22,7 +22,7 @@ final class ArgumentsTests: XCTestCase {
             let named = Set(text.matches(of: option).map { String(text[$0.range]) })
             XCTAssertEqual(named, Set(Arguments.takes[command]?.options.keys.map { $0 } ?? []), command)
             for name in named {
-                let words = [command, name] + (Arguments.takes[command]?.options[name] == true ? ["A=x"] : [])
+                let words = [command, name] + (Arguments.takes[command]?.options[name] == true ? [name == "--ssh" ? "on" : "A=x"] : [])
                     + (command == "add" ? ["~/a"] : command == "run" ? ["--", "x"] : [])
                 XCTAssertNoThrow(try Arguments.read(words).get(), "\(command) \(name) is read")
             }
@@ -135,7 +135,7 @@ final class ArgumentsTests: XCTestCase {
         refuses("group create a b", "too many words for group: 'b'")
     }
 
-    func testSetupTakesItsSixOptionsAnywhere() {
+    func testSetupTakesItsOptionsAnywhere() {
         accepts("setup", .setup(.init()))
         accepts("setup --storage gcs --bucket shrug-test --region auto --device laptop --profile work",
                 .setup(.init(storage: "gcs", bucket: "shrug-test", region: "auto", device: "laptop", profile: "work")))
@@ -199,6 +199,19 @@ final class ArgumentsTests: XCTestCase {
         refuses("login on off", "too many words for login: 'off'")
         refuses("login --on", "login has no option --on")
         XCTAssertTrue(Arguments.usage.contains("\n  login [on|off]           Open Shrug when you log in"))
+    }
+
+    func testSSHTakesOnOffOrNothing() {
+        accepts("ssh", .ssh(on: nil))
+        accepts("ssh on", .ssh(on: true))
+        accepts("ssh off", .ssh(on: false))
+        accepts("setup --ssh on", .setup(.init(ssh: true)))
+        accepts("setup --ssh off --profile work", .setup(.init(profile: "work", ssh: false)))
+        refuses("ssh maybe", "ssh takes on or off, not 'maybe'")
+        refuses("ssh on off", "too many words for ssh: 'off'")
+        refuses("setup --ssh", "--ssh needs a value")
+        refuses("setup --ssh yes", "--ssh takes on or off, not 'yes'")
+        XCTAssertTrue(Arguments.usage.contains("\n  ssh [on|off]             Make ssh and git use"))
     }
 
     func testQuitTakesNothing() {
