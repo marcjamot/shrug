@@ -306,7 +306,7 @@ final class SavedIndex {
     func sync(flush: Bool) throws {
         guard isOpen else { throw ShrugError("This Mac's index journal isn't open") }
         guard (flush ? fcntl(fd, F_FULLFSYNC) : fsync(fd)) == 0 else {
-            throw ShrugError("Could not save this Mac's index: \(String(cString: strerror(errno)))")
+            throw ShrugError("Couldn't save this Mac's index: \(String(cString: strerror(errno)))")
         }
     }
 }

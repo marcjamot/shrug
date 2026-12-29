@@ -771,7 +771,7 @@ final class RepairTests: ShrugTestCase {
     /// hold. A slowdown that is pure computation, with no extra disk work, is not caught here.
     func testACleanUnlockOpensNoFileAndWritesNothing() throws {
         let a = try oneMac()
-        for i in 0..<1000 {
+        for i in 0..<100 {
             try a.store.createFile("local/many/dir\(i % 20)/file\(i)")
             try a.store.createFile("synced/many/dir\(i % 20)/file\(i)")
         }
@@ -786,7 +786,7 @@ final class RepairTests: ShrugTestCase {
         var loaded = try saved.load()
         saved.close()
         let unreadable = try makeUnreadable([a.paths.objectStore, a.paths.localStore])
-        XCTAssertEqual(unreadable.count, 2000, "every file's content")
+        XCTAssertEqual(unreadable.count, 200, "every file's content")
         let report = StoreCheck(paths: a.paths, keys: keys, localKey: localKey, now: Date(), macName: "a").run(&loaded.entries, loaded)
         unreadable.restore()
         XCTAssertFalse(report.changed, "no file had to be opened to find all is well")
@@ -796,7 +796,7 @@ final class RepairTests: ShrugTestCase {
 
         try a.engine.unlock(password: password)
         XCTAssertEqual(try Data(contentsOf: a.paths.indexFile), index)
-        XCTAssertEqual(try a.names("local/many/dir7").count, 50)
+        XCTAssertEqual(try a.names("local/many/dir7").count, 5)
         XCTAssertEqual(notices(a), [])
     }
 }

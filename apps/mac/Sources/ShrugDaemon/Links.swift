@@ -154,6 +154,20 @@ extension Engine {
         }
     }
 
+    /// Takes the real file at `url` into Shrug, and deletes it. One that a program saves
+    /// meanwhile is taken in again, a few times at most: only what Shrug has is deleted.
+    private func moveIn(_ url: URL, to target: String, _ store: Store) throws {
+        for _ in 0..<5 {
+            let taken = try store.importFile(from: url, to: target)
+            if Store.FileStamp(url) == taken {
+                unlink(url.path)
+                return
+            }
+        }
+        throw ShrugError("\(paths.contract(url)) keeps changing, so it was left as it was. "
+                         + "An earlier version of it is in ~/Shrug/\(GroupPath.shown(target))")
+    }
+
     /// Makes the links on disk match the profile. Returns what it did, for the command line.
     @discardableResult
     func reconcile() -> [String] {
@@ -173,6 +187,8 @@ extension Engine {
         // A link that stays skipped or waiting isn't a notice: its state says so, and a notice
         // would come back on every run after you read it.
         for link in st.links {
+            // Shrug locked meanwhile: this store knows no files any more, so every one would look deleted.
+            guard self.store === store else { return notes }
             if let problem = problem(link) {
                 notes.append("skipped   \(link.path): \(problem)")
                 continue
@@ -189,6 +205,7 @@ extension Engine {
                 switch found(url, link.target) {
                 case .ourLink:
                     if store.entry(link.target) == nil && !store.isDirectory(link.target) {
+                        guard self.store === store else { return notes } // locked since, as above
                         if recorded[link.path] == link.target {
                             deleted.append(link)
                             recorded[link.path] = nil
@@ -226,9 +243,8 @@ extension Engine {
                     notes.append("linked    \(link.path) -> \(GroupPath.shown(link.target))")
                 case .file where recorded[link.path] == link.target:
                     // A program saved by replacing Shrug's link with a real file: that's an edit.
-                    try store.importFile(from: url, to: link.target)
                     filesChanged = true
-                    unlink(url.path)
+                    try moveIn(url, to: link.target, store)
                     try place(url, link.target)
                     notes.append("restored  \(link.path) (a program had replaced the link; its file is in Shrug now)")
                 case .otherLink where isRetargeted(link, recorded):
@@ -367,11 +383,12 @@ extension Engine {
         guard let store = store else { throw ShrugError("Shrug is locked") }
         let here = found(url, link.target)
         guard here != .folder else { throw ShrugError("\(tilde) is a folder: Shrug links single files") }
+        if let why = store.obstacle(link.target) {
+            throw ShrugError("Can't link \(tilde): \(why). Choose another place for it, or another group with --group")
+        }
         if store.entry(link.target) == nil {
-            guard !store.isDirectory(link.target) else { throw ShrugError("\(GroupPath.shown(link.target)) is a folder") }
             if here == .file || here == .otherLink {
-                try store.importFile(from: url, to: link.target)
-                unlink(url.path)
+                try moveIn(url, to: link.target, store)
             } else {
                 try store.createFile(link.target)
             }
@@ -387,6 +404,10 @@ extension Engine {
             links.append(link)
         }
         let notes = reconcile()
+        guard isUnlocked || found(url, link.target) == .ourLink else {
+            throw ShrugError("Shrug locked before it could link \(tilde). The file is in ~/Shrug/\(GroupPath.shown(link.target)). "
+                             + "Run the command again to link it")
+        }
         return .done((notes.isEmpty ? ["linked    \(tilde) -> \(GroupPath.shown(link.target))"] : notes).joined(separator: "\n"))
     }
 

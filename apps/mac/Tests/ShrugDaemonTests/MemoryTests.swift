@@ -113,7 +113,12 @@ enum MemorySearch {
             let n = Int(copied)
             let words = chunk.baseAddress!.assumingMemoryBound(to: UInt64.self)
             let wordMask = UInt64(pageMask) &* 0x0101_0101_0101_0101
-            for i in 0..<(n / 8) { words[i] ^= wordMask }
+            // Not `for i in 0..<…`: over the whole process's memory that takes seconds in a debug build.
+            var word = 0
+            while word < n / 8 {
+                words[word] ^= wordMask
+                word += 1
+            }
             for i in (n / 8 * 8)..<n { chunk[i] ^= pageMask }
             for r in ranges {
                 var from = chunk.baseAddress!
@@ -182,7 +187,7 @@ enum MemorySearch {
 }
 
 /// Locked means no keys in memory (see Engine), and the Shrug password, which opens everything
-/// and can't be changed, isn't left behind either.
+/// and can't be changed, isn't left behind either. Nor is the passphrase of an SSH key.
 final class MemoryTests: ShrugTestCase {
     func testLockingLeavesNoKeyOrPasswordInMemory() throws {
         try XCTSkipIf(MemorySearch.underThreadSanitizer,
@@ -244,13 +249,28 @@ final class MemoryTests: ShrugTestCase {
         let file = try open("prod/synced/key")
         let locked = try open("prod/synced/locked")
         _ = try a.engine.lockFile("prod/synced/locked")
-        // Unlocked, the master key is in memory: a search that misses it would prove nothing below.
-        XCTAssertEqual(Set(MemorySearch.find([master, file, locked, group, shared]).map(\.name)), [master.name, file.name],
+        // Of the fixture passphrase_random, which nothing else uses.
+        let passphrase = Masked("the passphrase", maskedBytes: [
+            8, 40, 12, 53, 56, 26, 11, 26, 5, 23, 30, 54, 48, 45, 16, 16, 56, 19, 13, 101, 108, 5, 104, 48,
+        ])
+        let privateKey = Masked("the private key", maskedBytes: [
+            151, 124, 74, 201, 190, 158, 187, 201, 38, 247, 186, 242, 18, 21, 154, 198,
+            163, 55, 140, 97, 254, 48, 249, 224, 198, 38, 229, 48, 41, 22, 236, 58,
+        ])
+        try put(sshFixture("passphrase_random"), a, "synced/ssh/id")
+        a.engine.prompter = FakePrompter { _ in passphrase.withPlain { .passphrase(String(decoding: $0, as: UTF8.self)) } }
+        let key = try XCTUnwrap(a.engine.agent.identities().first)
+        XCTAssertNotNil(a.engine.agent.sign(challenge, with: key.blob, for: ssh()))
+        // Unlocked, the master key is in memory: a search that misses it would prove nothing below. An SSH
+        // key's passphrase stays that long too, but the private key only while it signs.
+        XCTAssertEqual(Set(MemorySearch.find([master, file, passphrase, privateKey, locked, group, shared]).map(\.name)),
+                       [master.name, file.name, passphrase.name],
                        "a key that should be gone is here, or the search itself is broken")
         a.engine.lockNow("test")
         XCTAssertFalse(a.engine.isUnlocked)
 
-        let hits = MemorySearch.find([master, local, disk, disk.hex("the disk key in hex"), secret, file, group, shared])
+        let hits = MemorySearch.find([master, local, disk, disk.hex("the disk key in hex"), secret, file, group, shared,
+                                      passphrase, privateKey])
         XCTAssertTrue(hits.isEmpty, "left in memory after locking: \(hits)")
     }
 }

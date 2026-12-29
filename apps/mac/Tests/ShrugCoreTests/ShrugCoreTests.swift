@@ -4,7 +4,11 @@ import XCTest
 @testable import ShrugCore
 
 func bytes(_ n: Int, seed: UInt8 = 7) -> Data {
-    Data((0..<n).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(seed)) })
+    // They repeat every 256 bytes. Working out each one is slow in a debug build.
+    let pattern = Data((0..<256).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(seed)) })
+    var out = Data(capacity: n + pattern.count)
+    while out.count < n { out.append(pattern) }
+    return out.prefix(n)
 }
 
 class TempDirTestCase: XCTestCase {

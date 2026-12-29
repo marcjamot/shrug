@@ -26,7 +26,7 @@ final class KeyTests: XCTestCase {
                 XCTAssertEqual($0 as? SSHKeyError, expected, line: line)
             }
         }
-        assertRefused(try fixture("passphrase"), .passphraseProtected)
+        assertRefused(try fixture("passphrase"), .needsPassphrase(try fixtureKey("ed25519").publicKey.withoutComment()))
         assertRefused(try fixture("passphrase_pem"), .passphraseProtected)
         assertRefused(try fixture("ecdsa_pem_explicit_curve"), .oldFormat)
         assertRefused(try fixture("ed25519.pub"), .notAPrivateKey)
@@ -42,11 +42,83 @@ final class KeyTests: XCTestCase {
         }
     }
 
+    /// The same vectors as in OpenBSD's own tests.
+    func testDerivesKeysFromPassphrasesAsOpenBSDDoes() throws {
+        for (rounds, salt, expected) in [
+            (4, "salt", "5bbf0cc293587f1c3635555c27796598d47e579071bf427e9d8fbe842aba34d9"),
+            (4, "\0", "c12b566235eee04c212598970a579a67"),
+            (8, "salt", "e1367ec5151a33faac4cc1c144cd23fa15d5548493ecc99b9b5d9c0d3b27bec7"
+                + "6227ea66088b849b20ab7aa478010246e74bba51723fefa9f9474d6508845e8d"),
+        ] {
+            let key = try BcryptPBKDF.key(SecretBytes("password"), salt: Data(salt.utf8), rounds: rounds, count: expected.count / 2)
+            XCTAssertEqual(key.map { String(format: "%02x", $0) }.joined(), expected)
+        }
+    }
+
+    /// Takes more than a second in a debug build: each try works out a key, which is slow on purpose.
+    func testReadsKeysThatSSHKeygenGaveAPassphrase() throws {
+        let file = try temporaryFolder(self).appendingPathComponent("key")
+        for (name, cipher, passphrase, rounds) in [
+            ("ed25519", "aes256-ctr", "short", 1),
+            ("ecdsa256", "aes256-ctr", "longer than one block of the hash, which is 128 bytes: " + String(repeating: "x", count: 100), 2),
+            ("ecdsa384", "aes192-ctr", "with spaces, \"quotes\", ø and 🔑", 1),
+            ("ecdsa521", "aes128-ctr", "correct horse battery staple", 3),
+            ("rsa", "aes256-cbc", "from before OpenSSH 7.6", 1),
+        ] {
+            try? FileManager.default.removeItem(at: file)
+            try fixture(name).write(to: file)
+            chmod(file.path, 0o600)
+            let made = try runTool("ssh-keygen", ["-p", "-P", "", "-N", passphrase, "-a", "\(rounds)", "-Z", cipher, "-f", file.path], agent: "")
+            XCTAssertEqual(made.status, 0, made.output)
+            let contents = try Data(contentsOf: file)
+            let plain = try fixtureKey(name).publicKey, known = try plain.withoutComment()
+            XCTAssertThrowsError(try SSHPrivateKey(contents: contents)) {
+                XCTAssertEqual($0 as? SSHKeyError, .needsPassphrase(known), "\(name): known without the passphrase")
+            }
+            let key = try SSHPrivateKey(contents: contents, passphrase: SecretBytes(passphrase))
+            XCTAssertEqual(key.publicKey, plain)
+            XCTAssertTrue(plain.isValid(signature: try key.sign(Data("x".utf8), flags: .rsaSHA512), of: Data("x".utf8)), name)
+            for wrong in ["", String(passphrase.dropLast())] {
+                XCTAssertThrowsError(try SSHPrivateKey(contents: contents, passphrase: SecretBytes(wrong))) {
+                    XCTAssertEqual($0 as? SSHKeyError, .wrongPassphrase, name)
+                }
+            }
+        }
+    }
+
+    func testAPassphraseFileThatCannotBeUsedIsRefusedBeforeAnyWork() throws {
+        func changed(_ old: Data, _ new: Data) throws -> Data {
+            let lines = try fixtureText("passphrase").split(separator: "\n")
+            var decoded = Data(base64Encoded: lines.dropFirst().dropLast().joined())!
+            decoded.replaceSubrange(try XCTUnwrap(decoded.range(of: old)), with: new)
+            return Data("\(lines[0])\n\(decoded.base64EncodedString())\n\(lines.last!)\n".utf8)
+        }
+        // The rounds are followed by the number of keys, which is 1.
+        let once = Data([0, 0, 0, 1, 0, 0, 0, 1])
+        for rounds: UInt32 in [0, Encryption.maxRounds + 1, .max] {
+            let many = withUnsafeBytes(of: rounds.bigEndian) { Data($0) } + once.suffix(4)
+            XCTAssertThrowsError(try SSHPrivateKey(contents: changed(once, many), passphrase: SecretBytes("open sesame"))) {
+                XCTAssertEqual($0 as? SSHKeyError, .passphraseProtected)
+            }
+        }
+        for (old, new) in [("aes256-ctr", "aes256-gcm"), ("bcrypt", "scrypt")] {
+            XCTAssertThrowsError(try SSHPrivateKey(contents: changed(Data(old.utf8), Data(new.utf8)))) {
+                XCTAssertEqual($0 as? SSHKeyError, .passphraseProtected)
+            }
+        }
+        var asked = 0
+        XCTAssertThrowsError(try SSHPrivateKey(contents: fixture("passphrase"), passphrase: SecretBytes("open sesame"), isCancelled: {
+            asked += 1
+            return asked == 2
+        })) { XCTAssertTrue($0 is CancellationError) }
+    }
+
     /// One flipped bit, tried at places all over the file, gives an error, or a key that still works because the bit was in
     /// a part that doesn't matter (like the comment). Never a crash or a key that signs wrongly.
     func testFlippedBitsNeverGiveAWrongKey() throws {
-        for name in keyNames {
-            let original = try fixtureKey(name)
+        for name in keyNames + ["passphrase"] {
+            let passphrase = name == "passphrase" ? SecretBytes("open sesame") : nil
+            let original = try SSHPrivateKey(contents: fixture(name), passphrase: passphrase)
             let lines = try fixtureText(name).split(separator: "\n")
             let decoded = Data(base64Encoded: lines[1..<(lines.count - 1)].joined())!
             for position in stride(from: 0, to: decoded.count, by: name == "rsa" ? 211 : 29) {
@@ -54,7 +126,7 @@ final class KeyTests: XCTestCase {
                 flipped[position] ^= 1 << (position % 8)
                 let file = Data("\(lines[0])\n\(flipped.base64EncodedString())\n\(lines.last!)\n".utf8)
                 do {
-                    let key = try SSHPrivateKey(contents: file)
+                    let key = try SSHPrivateKey(contents: file, passphrase: passphrase)
                     XCTAssertEqual(key.publicKey.blob, original.publicKey.blob)
                     let signature = try key.sign(Data("x".utf8), flags: .rsaSHA512)
                     XCTAssertTrue(original.publicKey.isValid(signature: signature, of: Data("x".utf8)), "\(name) \(position)")

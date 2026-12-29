@@ -71,6 +71,61 @@ final class AgentTests: XCTestCase {
         }
     }
 
+    // MARK: A key handed over once
+
+    func testSSHAddHandsOverTheKeyThatIsExpectedAndNoOther() throws {
+        for (name, options) in [("ed25519", []), ("ecdsa384", ["-t", "60"]), ("rsa", ["-c"])] {
+            let handover = try SSHKeyHandover()
+            let file = folder.appendingPathComponent(name), other = folder.appendingPathComponent("ecdsa521")
+            for (url, key) in [(file, name), (other, "ecdsa521")] {
+                try fixture(key).write(to: url)
+                chmod(url.path, 0o600)
+            }
+            var results: [Int32] = []
+            let added = expectation(description: "added")
+            Thread {
+                for url in [other, file] {
+                    results.append((try? runTool("ssh-add", options + [url.path], agent: handover.socketPath).status) ?? -1)
+                }
+                added.fulfill()
+            }.start()
+            let deadline = Date().addingTimeInterval(10)
+            let expected = try fixtureKey(name).publicKey
+            let key = try XCTUnwrap(handover.receive(expected.blob, from: { _ in true }, until: { Date() > deadline }))
+            wait(for: [added], timeout: 10)
+            XCTAssertNotEqual(results[0], 0, "another key")
+            XCTAssertEqual(results[1], 0, name)
+            XCTAssertTrue(expected.isValid(signature: try key.sign(Data("x".utf8), flags: .rsaSHA256), of: Data("x".utf8)))
+        }
+    }
+
+    /// Takes a second: that is how long half a message is waited for.
+    func testAHandoverOnlyListensToTheRightProgramAndLeavesNothing() throws {
+        var handover: SSHKeyHandover? = try SSHKeyHandover()
+        let path = try XCTUnwrap(handover?.socketPath)
+        var info = stat()
+        XCTAssertEqual(stat((path as NSString).deletingLastPathComponent, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o700)
+        let client = try AgentClient(path)
+        client.send(Data([11]))
+        var asked = 0
+        XCTAssertNil(handover?.receive(Data(), from: { _ in false }, until: {
+            asked += 1
+            return asked > 3
+        }))
+        XCTAssertNil(client.receive(), "it hung up")
+
+        // The right program, asking for something else, and then sending half a message.
+        let sender = try AgentClient(path)
+        sender.send(Data([11]))
+        sender.sendRaw(Data([0, 0, 1, 0, 17]))
+        let deadline = Date().addingTimeInterval(0.1)
+        XCTAssertNil(handover?.receive(Data(), from: { _ in true }, until: { Date() > deadline }))
+        XCTAssertEqual(sender.receive(), failure)
+        handover = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (path as NSString).deletingLastPathComponent))
+    }
+
     // MARK: Asking the user
 
     func testARefusalReachesTheClient() throws {

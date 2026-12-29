@@ -324,6 +324,23 @@ final class Mac {
 
     func sync() { engine.replicator.pass() }
 
+    /// Makes every save of the index fail, as a disk error would, until `saveAgain`: the journal
+    /// that is open can't be written, and no new one can be made.
+    func stopSaving() throws {
+        let journal = try XCTUnwrap(realpath(paths.journalFile.path, nil))
+        defer { free(journal) }
+        var name = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let fd = try XCTUnwrap((0..<getdtablesize()).first {
+            fcntl($0, F_GETPATH, &name) == 0 && strcmp(name, journal) == 0
+        })
+        let readOnly = open(journal, O_RDONLY)
+        defer { close(readOnly) }
+        XCTAssertEqual(dup2(readOnly, fd), fd)
+        XCTAssertEqual(chmod(paths.state.path, 0o500), 0)
+    }
+
+    func saveAgain() { XCTAssertEqual(chmod(paths.state.path, 0o700), 0) }
+
     /// Makes the debounce wait of every pending change run out.
     func settle() {
         for (p, e) in store.pending() where e.changedAt != nil { store.update(p) { $0.changedAt = .distantPast } }
@@ -489,5 +506,9 @@ func snapshot(_ dir: URL, to copy: URL) throws {
 }
 
 func bytes(_ n: Int, seed: UInt8 = 7) -> Data {
-    Data((0..<n).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(seed)) })
+    // They repeat every 256 bytes. Working out each one is slow in a debug build.
+    let pattern = Data((0..<256).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(seed)) })
+    var out = Data(capacity: n + pattern.count)
+    while out.count < n { out.append(pattern) }
+    return out.prefix(n)
 }

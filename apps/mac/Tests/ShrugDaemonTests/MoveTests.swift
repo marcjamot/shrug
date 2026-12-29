@@ -22,9 +22,9 @@ final class MoveTests: ShrugTestCase {
     func notices(_ m: Mac) -> [String] { m.engine.status().notices }
 
     /// Every file at or below `dir`, with its content.
-    func files(_ m: Mac, under dir: String) throws -> [String: String] {
-        var out: [String: String] = [:]
-        for (p, e) in m.store.tree(dir) where e.kind == .file && !e.unsaved { out[p] = try m.text(p) }
+    func files(_ m: Mac, under dir: String) throws -> [String: Data] {
+        var out: [String: Data] = [:]
+        for (p, e) in m.store.tree(dir) where e.kind == .file && !e.unsaved { out[p] = try m.read(p) }
         return out
     }
 
@@ -88,8 +88,8 @@ final class MoveTests: ShrugTestCase {
         }
     }
 
-    /// Moving onto a file that's there: the file it replaces is given up first, and that's
-    /// saved. A crash at any step leaves the moved file under one of its names.
+    /// Moving onto a file that's there: a crash at any step leaves the moved file under one of
+    /// its names, or both, and never the replaced one deleted.
     func testACrashWhileReplacingAFileLeavesTheMovedFileUnderOneOfItsNames() throws {
         for step in [Store.MoveStep.copied, .placed, .saved] {
             let (a, b) = try twoMacs()
@@ -107,7 +107,7 @@ final class MoveTests: ShrugTestCase {
                 XCTAssertEqual(try again.text("synced/config"), "the old one")
                 XCTAssertEqual(try again.text("synced/config.new"), "the new one")
             case .placed:
-                XCTAssertNil(again.store.entry("synced/config"), "given up, as the move would")
+                XCTAssertEqual(try again.text("synced/config"), "the new one", "an edit of it, as the move would make")
                 XCTAssertEqual(try again.text("synced/config.new"), "the new one")
             case .saved:
                 XCTAssertEqual(try again.text("synced/config"), "the new one")
@@ -151,8 +151,6 @@ final class MoveTests: ShrugTestCase {
     /// Every move from one of the three folders to another.
     let pairs: [(FileClass, FileClass)] = [(.local, .synced), (.local, .remote), (.synced, .local),
                                            (.remote, .local), (.synced, .remote), (.remote, .synced)]
-    /// An empty file, a small one and one of several chunks.
-    let sizes = [0, 300, 3 * EncFormat.chunkSize + 17]
     /// An older time than any the test clock gives: 2001-09-09.
     let older = NFSTime(sec: 1_000_000_000, nsec: 250_000_000)
     var olderDate: Date { Date(timeIntervalSince1970: 1_000_000_000.25) }
@@ -181,71 +179,177 @@ final class MoveTests: ShrugTestCase {
         }
     }
 
-    func testAFileMovesBetweenAnyTwoFoldersWithItsContentModeAndTime() throws {
-        for (fromClass, toClass) in pairs {
-            for n in sizes {
-                let (a, b) = try twoMacs()
-                let from = "\(fromClass)/id_ed25519", to = "\(toClass)/id_work"
-                let what = "\(from) to \(to), \(n) bytes"
-                try a.write(from, bytes(n))
-                try makeExecutableAndOlder(a, from)
+    /// A program saves by renaming a new file over the old one, and Shrug locks or can't save its
+    /// index in the middle: both files are still there, also an edit that hasn't gone up, and the
+    /// link and the other Mac keep theirs.
+    func testAReplacingMoveThatIsInterruptedKeepsBothFiles() throws {
+        let (a, b) = try twoMacsFollowing()
+        try a.putHome(".config", "first")
+        _ = try a.engine.add(path: a.home(".config").path, target: "synced/config", cls: nil)
+        for (how, step) in [("lock", Store.MoveStep.copied), ("lock", .placed), ("disk", .copied), ("disk", .placed)] {
+            for from in ["synced/config.new", "local/config.new"] {
+                let what = "\(how), \(step), \(from)"
+                try a.write("synced/config", Data("uploaded".utf8))
                 a.sync()
                 b.sync()
-                if fromClass == .remote {
-                    XCTAssertEqual(a.store.entry(from)?.cached, false, "not on this Mac before the move: \(what)")
+                try offline { try a.write("synced/config", Data("the old one".utf8)) }
+                try a.write(from, Data("the new one".utf8))
+                a.store.moveStep = {
+                    guard $0 == step else { return }
+                    if how == "lock" { a.engine.lockNow("test") } else { try? a.stopSaving() }
                 }
-
-                try a.rename(from, to)
-                XCTAssertEqual(try a.read(to), bytes(n), what)
-                XCTAssertNil(a.store.entry(from), what)
-                let moved = try XCTUnwrap(a.store.entry(to), what)
-                XCTAssertEqual(moved.mode, 0o700, what)
-                XCTAssertEqual(moved.mtime, olderDate, what)
-                XCTAssertEqual(moved.size, Int64(n), what)
-                if toClass == .local {
-                    XCTAssertFalse(moved.dirty, "not waiting for anything: \(what)")
-                    XCTAssertNil(moved.version, what)
-                    XCTAssertEqual(try localNames(a), [try XCTUnwrap(moved.blob)], "under this Mac's key: \(what)")
-                    XCTAssertEqual(try objectNames(a), [], "nothing left in store/objects: \(what)")
+                XCTAssertThrowsError(try a.rename(from, "synced/config"), what)
+                if how == "lock" {
+                    try a.engine.unlock(password: password)
                 } else {
-                    XCTAssertTrue(moved.dirty, "waiting to upload: \(what)")
-                    XCTAssertNil(moved.blob, what)
-                    XCTAssertEqual(try objectNames(a), [objectName(a, to)], what)
-                    XCTAssertEqual(try localNames(a), [], "nothing left in store/local: \(what)")
+                    a.store.moveStep = nil
+                    a.saveAgain()
                 }
-                if fromClass == .local {
-                    XCTAssertNil(a.store.rawEntry(from), what)
-                } else {
-                    XCTAssertEqual(a.store.rawEntry(from)?.kind, .deleted, what)
-                    XCTAssertEqual(a.store.rawEntry(from)?.dirty, true, "deleted on the other Macs: \(what)")
-                }
-                let waiting = (toClass == .local ? 0 : 1) + (fromClass == .local ? 0 : 1)
-                XCTAssertEqual(a.engine.status().waiting, waiting, "the new path, and a delete marker: \(what)")
-                XCTAssertEqual(try temporaries(a), [], what)
-
+                XCTAssertEqual(try? a.text("synced/config"), "the old one", what)
+                XCTAssertEqual(try a.text(from), "the new one", what)
+                XCTAssertFalse(a.store.repair.changed, what)
+                a.engine.reconcile()
                 a.sync()
                 b.sync()
-                XCTAssertNil(a.engine.status().problem, what)
-                XCTAssertEqual(a.engine.status().waiting, 0, what)
-                XCTAssertNil(b.store.entry(from), what)
-                XCTAssertEqual(try a.read(to), bytes(n), what)
-                switch toClass {
-                case .local:
-                    XCTAssertNil(b.store.rawEntry(to), "local/ never leaves this Mac: \(what)")
-                    XCTAssertEqual(try objectNames(a), [], what)
-                case .synced:
-                    XCTAssertEqual(try objectNames(a), [objectName(a, to)], "kept on this Mac: \(what)")
-                case .remote:
-                    XCTAssertEqual(a.store.entry(to)?.cached, false, "uploaded, it leaves this Mac: \(what)")
-                    XCTAssertEqual(try objectNames(a), [], what)
-                }
-                if toClass != .local {
-                    XCTAssertEqual(try b.read(to), bytes(n), what)
-                    XCTAssertEqual(b.store.entry(to)?.mode, 0o700, what)
-                    XCTAssertEqual(b.store.entry(to)?.mtime, olderDate, what)
-                }
-                try startOver()
+                XCTAssertEqual(a.engine.stateCopy()?.links.count, 1, what)
+                XCTAssertEqual(try? b.text("synced/config"), "the old one", what)
+
+                try a.rename(from, "synced/config")
+                XCTAssertEqual(try a.text("synced/config"), "the new one", what)
+                a.sync()
+                b.sync()
+                XCTAssertEqual(try b.text("synced/config"), "the new one", what)
             }
+        }
+    }
+
+    /// An upload of the file being replaced puts its sealed copy in the file's place when it's done:
+    /// in the middle of the move that would be the old content over the new.
+    func testNoUploadTouchesAFileWhileAnotherReplacesIt() throws {
+        let (a, _) = try twoMacs()
+        for from in ["synced/config.new", "local/config.new"] {
+            try a.write("synced/config", Data("the old one".utf8))
+            try a.write(from, Data("the new one".utf8))
+            var steps = 0
+            a.store.moveStep = { [store = a.store] step in
+                steps += 1
+                XCTAssertFalse(store.fileLock("synced/config").try(), "\(from), \(step)")
+            }
+            try a.rename(from, "synced/config")
+            a.store.moveStep = nil
+            XCTAssertEqual(steps, 3, from)
+            XCTAssertEqual(try a.text("synced/config"), "the new one", from)
+        }
+    }
+
+    /// A group is deleted while a file moves into it: the file stays where it was.
+    func testAMoveIntoAGroupBeingDeletedKeepsTheFile() throws {
+        let (a, _) = try twoMacs()
+        _ = try a.engine.createGroup("prod", password: password)
+        try a.write("synced/token", Data("secret".utf8))
+        a.sync()
+        a.store.moveStep = { if $0 == .placed { XCTAssertNotNil(try? a.engine.deleteGroup("prod")) } }
+        XCTAssertThrowsError(try a.rename("synced/token", "prod/synced/token"))
+        a.store.moveStep = nil
+        XCTAssertEqual(try a.text("synced/token"), "secret")
+        XCTAssertNil(a.store.entry("prod/synced/token"))
+    }
+
+    /// When the move can't be saved it fails, and the file keeps its old name, its copy and its
+    /// place in the index: an old copy never goes before the index names the new one.
+    func testAMoveThatCantBeSavedChangesNothing() throws {
+        let (a, b) = try twoMacs()
+        for (from, to) in [("synced/dir", "synced/moved"), ("synced/dir", "local/dir"), ("local/dir", "synced/dir")] {
+            let what = "\(from) to \(to)"
+            try a.mkdirs(from)
+            try a.write(from + "/one", Data("1".utf8))
+            try a.write(from + "/two", Data("2".utf8))
+            a.sync()
+            let before = try (contentNames(a.paths.objectStore), contentNames(a.paths.localStore))
+            a.store.moveStep = { if $0 == .placed { try? a.stopSaving() } }
+            XCTAssertThrowsError(try a.rename(from, to), what)
+            a.store.moveStep = nil
+            a.saveAgain()
+            XCTAssertEqual(try files(a, under: from), [from + "/one": Data("1".utf8), from + "/two": Data("2".utf8)], what)
+            XCTAssertFalse(a.store.exists(to), what)
+            XCTAssertEqual(try contentNames(a.paths.objectStore), before.0, what)
+            XCTAssertEqual(try contentNames(a.paths.localStore), before.1, what)
+
+            try a.rename(from, to)
+            XCTAssertEqual(try files(a, under: to), [to + "/one": Data("1".utf8), to + "/two": Data("2".utf8)], what)
+            a.sync()
+            b.sync()
+            XCTAssertEqual(try files(b, under: "synced"), try files(a, under: "synced"), what)
+            try a.remove(to + "/one")
+            try a.remove(to + "/two")
+        }
+    }
+
+    /// A file of several chunks. (Empty and small ones are in the folder that moves below.)
+    func testAFileMovesBetweenAnyTwoFoldersWithItsContentModeAndTime() throws {
+        let content = bytes(3 * EncFormat.chunkSize + 17)
+        for (fromClass, toClass) in pairs {
+            let (a, b) = try twoMacs()
+            let from = "\(fromClass)/id_ed25519", to = "\(toClass)/id_work"
+            let what = "\(from) to \(to)"
+            try a.write(from, content)
+            try makeExecutableAndOlder(a, from)
+            a.sync()
+            b.sync()
+            if fromClass == .remote {
+                XCTAssertEqual(a.store.entry(from)?.cached, false, "not on this Mac before the move: \(what)")
+            }
+
+            try a.rename(from, to)
+            XCTAssertEqual(try a.read(to), content, what)
+            XCTAssertNil(a.store.entry(from), what)
+            let moved = try XCTUnwrap(a.store.entry(to), what)
+            XCTAssertEqual(moved.mode, 0o700, what)
+            XCTAssertEqual(moved.mtime, olderDate, what)
+            XCTAssertEqual(moved.size, Int64(content.count), what)
+            if toClass == .local {
+                XCTAssertFalse(moved.dirty, "not waiting for anything: \(what)")
+                XCTAssertNil(moved.version, what)
+                XCTAssertEqual(try localNames(a), [try XCTUnwrap(moved.blob)], "under this Mac's key: \(what)")
+                XCTAssertEqual(try objectNames(a), [], "nothing left in store/objects: \(what)")
+            } else {
+                XCTAssertTrue(moved.dirty, "waiting to upload: \(what)")
+                XCTAssertNil(moved.blob, what)
+                XCTAssertEqual(try objectNames(a), [objectName(a, to)], what)
+                XCTAssertEqual(try localNames(a), [], "nothing left in store/local: \(what)")
+            }
+            if fromClass == .local {
+                XCTAssertNil(a.store.rawEntry(from), what)
+            } else {
+                XCTAssertEqual(a.store.rawEntry(from)?.kind, .deleted, what)
+                XCTAssertEqual(a.store.rawEntry(from)?.dirty, true, "deleted on the other Macs: \(what)")
+            }
+            let waiting = (toClass == .local ? 0 : 1) + (fromClass == .local ? 0 : 1)
+            XCTAssertEqual(a.engine.status().waiting, waiting, "the new path, and a delete marker: \(what)")
+            XCTAssertEqual(try temporaries(a), [], what)
+
+            a.sync()
+            b.sync()
+            XCTAssertNil(a.engine.status().problem, what)
+            XCTAssertEqual(a.engine.status().waiting, 0, what)
+            XCTAssertNil(b.store.entry(from), what)
+            XCTAssertEqual(try a.read(to), content, what)
+            switch toClass {
+            case .local:
+                XCTAssertNil(b.store.rawEntry(to), "local/ never leaves this Mac: \(what)")
+                XCTAssertEqual(try objectNames(a), [], what)
+            case .synced:
+                XCTAssertEqual(try objectNames(a), [objectName(a, to)], "kept on this Mac: \(what)")
+            case .remote:
+                XCTAssertEqual(a.store.entry(to)?.cached, false, "uploaded, it leaves this Mac: \(what)")
+                XCTAssertEqual(try objectNames(a), [], what)
+            }
+            if toClass != .local {
+                XCTAssertEqual(try b.read(to), content, what)
+                XCTAssertEqual(b.store.entry(to)?.mode, 0o700, what)
+                XCTAssertEqual(b.store.entry(to)?.mtime, olderDate, what)
+            }
+            try startOver()
         }
     }
 
@@ -264,8 +368,8 @@ final class MoveTests: ShrugTestCase {
             b.sync()
 
             try a.rename(from, to)
-            let big = String(decoding: bytes(2 * EncFormat.chunkSize + 5), as: UTF8.self)
-            let expected = [to + "/notes.txt": "read me", to + "/keys/big.bin": big, to + "/keys/empty": ""]
+            let expected = [to + "/notes.txt": Data("read me".utf8), to + "/keys/big.bin": bytes(2 * EncFormat.chunkSize + 5),
+                            to + "/keys/empty": Data()]
             XCTAssertEqual(try files(a, under: to), expected, what)
             XCTAssertEqual(try a.read(to + "/._notes.txt"), bytes(4096), "the unsaved file came along: \(what)")
             XCTAssertEqual(try a.names(to), ["keys", "notes.txt"], what)
@@ -452,14 +556,14 @@ final class MoveTests: ShrugTestCase {
                     let (a, b) = try twoMacs()
                     let from = "\(fromClass)/draft", to = "\(toClass)/draft"
                     let what = "\(from) to \(to), \(step)\(replacing ? ", replacing" : "")"
-                    let content = String(decoding: bytes(EncFormat.chunkSize + 9), as: UTF8.self)
+                    let content = bytes(EncFormat.chunkSize + 9)
                     if replacing { try a.write(to, Data("the old one".utf8)) }
-                    try a.write(from, Data(content.utf8))
+                    try a.write(from, content)
                     a.sync()
                     b.sync()
                     let copy = crash(a, at: step)
                     try a.rename(from, to)
-                    XCTAssertEqual(try a.text(to), content, what)
+                    XCTAssertEqual(try a.read(to), content, what)
 
                     let again = try restarted(a, from: copy)
                     XCTAssertEqual(try temporaries(again), [], "temporary files are removed: \(what)")
@@ -467,15 +571,15 @@ final class MoveTests: ShrugTestCase {
                     let all = try files(again, under: "local").merging(try files(again, under: "synced")) { $1 }
                     switch step {
                     case .copied:
-                        XCTAssertEqual(try again.text(from), content, what)
+                        XCTAssertEqual(try again.read(from), content, what)
                         if replacing { XCTAssertEqual(try again.text(to), "the old one", what) }
                         XCTAssertEqual(all.count, replacing ? 2 : 1, what)
                         XCTAssertEqual(notices(again), [], what)
                     case .placed:
-                        XCTAssertEqual(try again.text(from), content, "still under its old name: \(what)")
+                        XCTAssertEqual(try again.read(from), content, "still under its old name: \(what)")
                         if toClass == .synced && replacing {
-                            XCTAssertNil(again.store.entry(to), "given up, as the move would: \(what)")
-                            XCTAssertEqual(all.count, 1, what)
+                            XCTAssertEqual(try again.read(to), content, "an edit of it, as the move would make: \(what)")
+                            XCTAssertEqual(all.count, 2, what)
                             XCTAssertEqual(notices(again), [], what)
                         } else {
                             if replacing { XCTAssertEqual(try again.text(to), "the old one", what) }
@@ -485,7 +589,7 @@ final class MoveTests: ShrugTestCase {
                             XCTAssertTrue(notices(again).contains { $0.contains("made-up names") }, what)
                         }
                     case .saved:
-                        XCTAssertEqual(try again.text(to), content, what)
+                        XCTAssertEqual(try again.read(to), content, what)
                         XCTAssertNil(again.store.entry(from), what)
                         XCTAssertEqual(all.count, 1, what)
                         XCTAssertEqual(notices(again), [], what)

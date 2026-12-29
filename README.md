@@ -79,7 +79,17 @@ Host *
 
 Or set it in your shell's profile: `export SSH_AUTH_SOCK=~/.shrug/agent.sock`.
 
-The agent offers the private keys that are directly in a group's `synced/ssh` or `local/ssh` folder and have no passphrase. It learns a locked group's keys the first time you unlock that group on this Mac. It learns keys you add later the next time you unlock it. After that it offers them while the group is locked too, and asks you when one is used. *Once* and *This terminal* then allow signing only, not reading the key.
+The agent offers the private keys that are directly in a group's `synced/ssh`, `local/ssh` or `remote/ssh` folder. A key in `remote/ssh` is fetched when it's used, so that needs a connection. The agent learns about a locked group's keys the first time you unlock that group on this Mac. It learns keys you add later the next time you unlock it. After that it offers them while the group is locked too, and asks you when one is used. *Once* and *This terminal* then allow signing only, not reading the key.
+
+A key can have a passphrase. If the key or its group is unlocked and the passphrase is saved in the macOS keychain, Shrug uses it from there. Otherwise, Shrug asks for it when the key is first used and keeps it only in memory, until you lock the key or its group, Shrug locks, or the key file changes. For a locked key, Shrug asks even if the passphrase is in the keychain, because looking there would let other programs get at the key. To save a passphrase in the keychain:
+
+```
+SSH_AUTH_SOCK=~/.shrug/agent.sock ssh-add --apple-use-keychain ~/Shrug/<group>/<folder>/ssh/<key>
+```
+
+The command ends with `Could not add identity`, because Shrug's agent doesn't accept keys from other programs. The passphrase is still saved. The keychain looks up a passphrase by the key's path, so one you saved for `~/.ssh/<key>` works for as long as Shrug's link is there.
+
+Some keys with a passphrase don't work with the agent: those in the older PEM format, those encrypted with AES-GCM or ChaCha20, and those made with more than 2000 rounds (`ssh-keygen -a`). Shrug tells you if you have one. `ssh-keygen -p -f <key>` converts the key, even if you keep the same passphrase.
 
 If `~/.ssh` has a link to a key in a locked group, ssh opens that file before it asks the agent, so Shrug asks you about the file first. `shrug remove ~/.ssh/<key>` removes only the link, on this Mac. The key stays in `~/Shrug`.
 
@@ -89,6 +99,7 @@ If `~/.ssh` has a link to a key in a locked group, ssh opens that file before it
 - A program that has received a secret can keep it or pass it on. Locking doesn't take it back.
 - `shrug run` puts the secret in the command's environment variables, where your other programs can read it while the command runs. If a tool can get its secret by running a command, have it run `shrug get` instead.
 - Keys in an unlocked group, keys whose file you unlocked, and keys in `default` while Shrug is unlocked can all be used to sign without Shrug asking you. That only applies to programs on this Mac: if a server you've forwarded the agent to wants to use a key, Shrug asks you every time, and each approval covers one signature.
+- If the passphrase of an SSH key is in the macOS keychain, any program that can read the key file can use the key, the same way ssh does. For a key in an unlocked group, the passphrase then protects nothing on this Mac.
 
 ## License
 

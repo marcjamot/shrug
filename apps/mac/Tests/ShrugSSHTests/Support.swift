@@ -12,6 +12,11 @@ func fixtureText(_ name: String) throws -> String { String(decoding: try fixture
 
 func fixtureKey(_ name: String) throws -> SSHPrivateKey { try SSHPrivateKey(contents: fixture(name)) }
 
+extension SSHPublicKey {
+    /// As it's known of a key file whose passphrase isn't.
+    func withoutComment() throws -> SSHPublicKey { try SSHPublicKey(blob: blob) }
+}
+
 /// A folder with a path short enough for a socket, gone when the test ends.
 func temporaryFolder(_ test: XCTestCase) throws -> URL {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-\(UInt32.random(in: 0 ... .max))")

@@ -123,7 +123,7 @@ final class Store {
     /// Everything in the journal is on the disk…
     private var onDisk = true
     /// …and through the disk's own cache, along with every file `sync` put on the disk.
-    private var flushed = true
+    private(set) var flushed = true
     /// Bytes at the end of the journal that didn't open when the index was read: what a crash
     /// while saving leaves.
     let ignoredJournalBytes: Int
@@ -269,6 +269,29 @@ final class Store {
     private func record(flush: Bool) -> Bool {
         saveLock.lock()
         defer { saveLock.unlock() }
+        return recordHeld(flush: flush)
+    }
+
+    /// Changes entries and saves that, as one step: Shrug locks before it or after it, never in
+    /// between. If this throws, the entries are as they were.
+    private func commit(flush: Bool, _ changes: () throws -> [(String, Entry?)]) throws {
+        saveLock.lock()
+        defer { saveLock.unlock() }
+        let before = try lock.withLock {
+            guard !closed else { throw ShrugError("Shrug locked before the file was saved") }
+            let new = try changes()
+            let before = new.map { ($0.0, entries[$0.0]) }
+            for (path, e) in new { put(path, e) }
+            return before
+        }
+        guard recordHeld(flush: flush) else {
+            lock.withLock { for (path, e) in before { put(path, e) } }
+            throw ShrugError("Couldn't save this Mac's index")
+        }
+    }
+
+    /// `record`, called with `saveLock` held.
+    private func recordHeld(flush: Bool) -> Bool {
         // After a failure that left no journal to add to, the whole index is written instead.
         guard index.isOpen else { return rewrite() }
         lock.lock()
@@ -356,7 +379,7 @@ final class Store {
                 saveLock.unlock()
             }
         }
-        guard record(flush: false) else { throw ShrugError("Could not save this Mac's index") }
+        guard record(flush: false) else { throw ShrugError("Couldn't save this Mac's index") }
     }
 
     /// Saves and forgets everything: called on lock. What's saved and the moment the store
@@ -601,6 +624,18 @@ final class Store {
 
     func exists(_ path: String) -> Bool { entry(path) != nil || isDirectory(path) }
 
+    /// What keeps a file from being at `path`, whatever it is called: a folder there, or a file
+    /// where one of the folders it is in would be. Nil if nothing does.
+    func obstacle(_ path: String) -> String? {
+        if isDirectory(path) { return "\(GroupPath.shown(path)) is a folder" }
+        var above = Store.parent(path)
+        while !above.isEmpty {
+            if entry(above)?.kind == .file { return "\(GroupPath.shown(above)) is a file" }
+            above = Store.parent(above)
+        }
+        return nil
+    }
+
     /// When a folder's names last changed, or else the time it was made with or given since;
     /// nil if neither is known.
     func folderTime(_ path: String) -> Date? {
@@ -821,34 +856,35 @@ final class Store {
 
     /// A new, empty file (replacing a delete marker if there is one).
     func createFile(_ path: String, mode: UInt16 = 0o600) throws {
-        guard let cls = Store.fileClass(path), isInKnownGroup(path) else { throw ShrugError("Not in a Shrug folder") }
+        guard Store.fileClass(path) != nil, isInKnownGroup(path) else { throw ShrugError("Not in a Shrug folder") }
+        if let why = obstacle(path) { throw ShrugError(why) }
         lock.lock()
         let isClosed = closed
         lock.unlock()
         guard !isClosed else { throw ShrugError("Shrug is locked") }
+        let e = newFile(path, mode: mode)
+        guard FileManager.default.createFile(atPath: backingURL(path, e).path,
+                                             contents: isLocalOnly(path, e) ? Data() : ObjectFormat.blankPrefix(),
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw ShrugError("Cannot create a file in ~/.shrug")
+        }
+        set(path, e)
+        save()
+    }
+
+    /// The entry of a new edit made now at `path`, where the index may know an earlier one.
+    private func newFile(_ path: String, mode: UInt16) -> Entry {
         let previous = rawEntry(path)
         var e = Entry(kind: .file, at: clock.nowMs)
         e.mode = mode & 0o100 != 0 ? 0o700 : 0o600
         e.version = previous?.version
         e.gen = (previous?.gen ?? 0) + 1
         e.changedAt = e.editedAt
-        e.cached = cls != .local
+        e.cached = Store.fileClass(path) != .local
         // Where the index already knows the path, the new file takes its place there.
         e.unsaved = previous == nil && Store.isAppleDouble(Store.name(path))
-        let contents: Data
-        if isLocalOnly(path, e) {
-            e.blob = ShrugCrypto.randomHex()
-            contents = Data()
-        } else {
-            e.dirty = true
-            contents = ObjectFormat.blankPrefix()
-        }
-        guard FileManager.default.createFile(atPath: backingURL(path, e).path, contents: contents,
-                                             attributes: [.posixPermissions: 0o600]) else {
-            throw ShrugError("Cannot create a file in ~/.shrug")
-        }
-        set(path, e)
-        save()
+        if isLocalOnly(path, e) { e.blob = previous?.blob ?? ShrugCrypto.randomHex() } else { e.dirty = true }
+        return e
     }
 
     func mkdir(_ path: String) {
@@ -905,9 +941,10 @@ final class Store {
         return Store.isAppleDouble(Store.name(to)) && rawEntry(to)?.unsaved != false
     }
 
-    /// The steps of a move, for tests that look at what a crash at each one would leave.
+    /// The steps of a move, and of taking in a real file (`importFile`), for tests that look at
+    /// what a crash at each one would leave.
     enum MoveStep { case copied, placed, saved }
-    /// Tests only: called as a move reaches each step.
+    /// Tests only: called as a move, or a file being taken in, reaches each step.
     var moveStep: ((MoveStep) -> Void)?
 
     /// Moves a file or folder (and everything in it), within one of the three folders, from
@@ -928,26 +965,29 @@ final class Store {
     /// 1. Each copy gets a second name, or is sealed again (and put on the disk, through its
     ///    cache), under a temporary name next to its new place. A crash leaves temporary files,
     ///    which the check at unlock removes (see StoreCheck).
-    /// 2. A file being replaced whose copy is where the moved one goes is given up first, and
-    ///    that's saved, as `remove` does: two names can't share one place.
+    /// 2. A file being replaced whose copy is where the moved one goes is saved as changed first,
+    ///    as for any edit, and its content gets a second name, to put it back if a step fails.
     /// 3. The temporary names become the new ones. A crash from here until the move is saved
-    ///    leaves the file at its old name, and a copy sealed again at a name the index doesn't
-    ///    know: the check removes it unopened if the index knew its path before, or else keeps
-    ///    it under a made-up name in recovered (a duplicate, never a loss).
+    ///    leaves the file at its old name, and its content also at the new one: as an edit of the
+    ///    file it replaces, or else at a name the index doesn't know. The check then removes it
+    ///    unopened if the index knew its path before, or else keeps it under a made-up name in
+    ///    recovered (a duplicate, never a loss).
     /// 4. The move is saved, through the disk's cache when content was sealed again.
     /// 5. The old names go, and the content of a replaced file.
     ///
     /// Out of local/, the moved files wait to upload. Into local/, they wait for nothing, and
     /// the old paths become delete markers for the other Macs, as for any path left outside it.
     ///
-    /// If a step fails (a new name can't be made, a copy can't be read or written), nothing
-    /// changes, the temporary files go, and this throws.
+    /// If a step fails (a new name can't be made, a copy can't be read or written, the move can't
+    /// be saved, Shrug locks, the group moved to is deleted), nothing moves, the new names go,
+    /// and this throws. A file that was to be replaced keeps its content, as a new edit.
     func rename(_ from: String, _ to: String) throws {
         let resealing = Store.sealing(from) != Store.sealing(to)
         let regrouping = Store.sealing(from).group != Store.sealing(to).group
-        let (moving, held) = entriesToMove(from, locking: resealing, unsaved: regrouping)
+        let (moving, held) = entriesToMove(from, to, locking: resealing, unsaved: regrouping)
         defer { for l in held { l.unlock() } }
         guard !moving.isEmpty else { throw ShrugError("Nothing to move") }
+        let groupKey = try contentKey(to, local: false)
         var made: [(temporary: URL, place: URL)] = []
         var old: [URL] = []
         // The random names of files moving into local/, and of unsaved ones moving to another group.
@@ -980,7 +1020,7 @@ final class Store {
                 if resealing {
                     try reseal(path, to: temporary, as: new, local: Store.fileClass(new) == .local)
                 } else if link(backingURL(path, e).path, temporary.path) != 0 {
-                    throw ShrugError("Cannot give a local copy its new name: \(String(cString: strerror(errno)))")
+                    throw ShrugError("Can't rename a local copy: \(String(cString: strerror(errno)))")
                 }
                 old.append(backingURL(path, e))
             }
@@ -992,89 +1032,97 @@ final class Store {
         }
         moveStep?(.copied)
 
+        // The content of the file being replaced: where it stays until the move is saved, or
+        // where the moved copy goes, and the second name it gets then.
         var replaced: URL?
-        var givenUp: Entry?
-        if let target = entry(to), target.kind == .file, hasLocalCopy(to, target) {
-            let place = backingURL(to, target)
-            if made.contains(where: { $0.place == place }) {
-                givenUp = rawEntry(to)
-                _ = removeEntry(to, target)
-                guard save() else {
-                    givenUp.map { set(to, $0) }
-                    for m in made { unlink(m.temporary.path) }
-                    throw ShrugError("Could not save this Mac's index")
+        var overwritten: URL?
+        let kept = paths.objectStore.appendingPathComponent(".tmp-\(UUID().uuidString)")
+        defer { unlink(kept.path) }
+        var placed: [URL] = []
+        do {
+            try lock.withLock {
+                // Once Shrug has locked no entry is known, and a file that is here would look like none.
+                guard !closed else { throw ShrugError("Shrug locked before the file was saved") }
+                guard let target = entries[to], target.kind == .file, hasLocalCopy(to, target) else { return }
+                let place = backingURL(to, target)
+                guard made.contains(where: { $0.place == place }) else { return replaced = place }
+                overwritten = place
+                var edit = newFile(to, mode: target.mode)
+                edit.size = target.size
+                put(to, edit)
+            }
+            if let overwritten {
+                guard save() else { throw ShrugError("Couldn't save this Mac's index") }
+                guard link(overwritten.path, kept.path) == 0 else {
+                    throw ShrugError("Can't save a copy of the file being replaced: \(String(cString: strerror(errno)))")
                 }
-            } else {
-                replaced = place
             }
-        }
-        for (i, m) in made.enumerated() where Darwin.rename(m.temporary.path, m.place.path) != 0 {
-            let why = String(cString: strerror(errno))
-            for done in made[..<i] { unlink(done.place.path) }
-            for left in made[i...] { unlink(left.temporary.path) }
-            if let givenUp {
-                set(to, givenUp)
-                save()
+            for m in made {
+                guard Darwin.rename(m.temporary.path, m.place.path) == 0 else {
+                    throw ShrugError("Can't rename a local copy: \(String(cString: strerror(errno)))")
+                }
+                placed.append(m.place)
             }
-            throw ShrugError("Cannot give a local copy its new name: \(why)")
-        }
-        moveStep?(.placed)
+            moveStep?(.placed)
 
-        let now = clock.nowMs
-        lock.lock()
-        guard !closed else {
-            lock.unlock()
-            for m in made { unlink(m.place.path) }
-            throw ShrugError("Shrug locked during the move")
-        }
-        for (path, e) in moving {
-            let new = to + path.dropFirst(from.count)
-            let previous = entries[new]
-            var moved = e
-            moved.gen = (previous?.gen ?? 0) + e.gen + 1
-            // Outside local/ a moved file's content is on this Mac, and a saved one waits to upload.
-            let outside = Store.fileClass(new) != .local
-            moved.cached = outside && e.kind == .file
-            if e.unsaved {
-                if let blob = blobs[path] { moved.blob = blob }
-                put(path, nil)
-                put(new, moved)
-                continue
+            let now = clock.nowMs
+            // Content sealed again loses its old copy next, so the move must be past the disk's cache.
+            try commit(flush: resealing) {
+                // Its group is still unlocked, and not another one made under the same name.
+                guard try contentKey(to, local: false) == groupKey else { throw ShrugError("The destination group was deleted") }
+                var changes: [(String, Entry?)] = []
+                for (path, e) in moving {
+                    let new = to + path.dropFirst(from.count)
+                    let previous = entries[new]
+                    var moved = e
+                    moved.gen = max(previous?.gen ?? 0, e.gen) + 1
+                    // Outside local/ a moved file's content is on this Mac, and a saved one waits to upload.
+                    let outside = Store.fileClass(new) != .local
+                    moved.cached = outside && e.kind == .file
+                    if e.unsaved {
+                        if let blob = blobs[path] { moved.blob = blob }
+                        changes += [(path, nil), (new, moved)]
+                        continue
+                    }
+                    moved.version = previous?.version
+                    moved.editedAt = now
+                    moved.changedAt = now
+                    moved.dirty = outside
+                    if resealing { moved.blob = blobs[path] }
+                    var marker: Entry?
+                    if Store.fileClass(path) != .local {
+                        marker = Entry(kind: .deleted, at: now)
+                        marker?.version = e.version
+                        marker?.gen = e.gen + 1
+                        marker?.dirty = true
+                        marker?.changedAt = now
+                    }
+                    changes += [(path, marker), (new, moved)]
+                }
+                return changes
             }
-            moved.version = previous?.version
-            moved.editedAt = now
-            moved.changedAt = now
-            moved.dirty = outside
-            if resealing { moved.blob = blobs[path] }
-            if Store.fileClass(path) == .local {
-                put(path, nil)
-            } else {
-                var marker = Entry(kind: .deleted, at: now)
-                marker.version = e.version
-                marker.gen = e.gen + 1
-                marker.dirty = true
-                marker.changedAt = now
-                put(path, marker)
-            }
-            put(new, moved)
+        } catch {
+            for m in made { unlink(m.temporary.path) }
+            for place in placed where place != overwritten { unlink(place.path) }
+            // Without a second name yet, its content never left its place.
+            if let overwritten { Darwin.rename(kept.path, overwritten.path) }
+            throw error
         }
-        lock.unlock()
-        // Content sealed again loses its old copy next, so the move must be past the disk's cache.
-        record(flush: resealing)
         moveStep?(.saved)
         for url in old { unlink(url.path) }
         if let replaced { unlink(replaced.path) }
     }
 
-    /// The entries a move takes: the path's and everything below it, shortest path first. With
+    /// The entries a move takes: the path's and everything below it, shortest path first. The path
+    /// they move to is always locked, so no upload or write changes what is there meanwhile. With
     /// `locking`, the saved files among them (with `unsaved`, the unsaved ones too) are locked,
     /// in order, so two moves never wait on each other, and the entries read again until no
     /// file came or went meanwhile.
-    private func entriesToMove(_ from: String, locking: Bool, unsaved: Bool) -> ([(String, Entry)], [NSLock]) {
+    private func entriesToMove(_ from: String, _ to: String, locking: Bool, unsaved: Bool) -> ([(String, Entry)], [NSLock]) {
         var held: [String] = []
         while true {
             let moving = tree(from).sorted { $0.0.count < $1.0.count }
-            let files = locking ? moving.filter { $0.1.kind == .file && (unsaved || !$0.1.unsaved) }.map(\.0).sorted() : []
+            let files = ((locking ? moving.filter { $0.1.kind == .file && (unsaved || !$0.1.unsaved) }.map(\.0) : []) + [to]).sorted()
             if files == held { return (moving, held.map(fileLock)) }
             for p in held { fileLock(p).unlock() }
             for p in files { fileLock(p).lock() }
@@ -1096,37 +1144,125 @@ final class Store {
     /// too, and with it everything put on the disk before.
     private func putOnDisk(_ url: URL, throughCache: Bool) throws {
         let fd = Darwin.open(url.path, O_RDONLY)
-        guard fd >= 0 else { throw ShrugError("Cannot open a copy: \(String(cString: strerror(errno)))") }
+        guard fd >= 0 else { throw ShrugError("Can't open a local copy: \(String(cString: strerror(errno)))") }
         defer { Darwin.close(fd) }
         guard (throughCache ? fcntl(fd, F_FULLFSYNC) : fsync(fd)) == 0 else {
-            throw ShrugError("Could not sync a copy: \(String(cString: strerror(errno)))")
+            throw ShrugError("Couldn't finish writing a local copy to disk: \(String(cString: strerror(errno)))")
         }
     }
 
-    /// Copies a real file's content in, as a new edit (creating the entry if needed).
-    func importFile(from url: URL, to path: String) throws {
-        if entry(path) == nil { try createFile(path) }
-        guard let input = FileHandle(forReadingAtPath: url.path) else { throw ShrugError("Cannot read \(url.path)") }
-        defer { try? input.close() }
-        var st = stat()
-        let exec = stat(url.path, &st) == 0 && st.st_mode & 0o100 != 0
+    /// Copies a real file's content in, as a new edit (creating the entry if needed). Once this
+    /// returns, the copy and the index that names it are on the disk, through its cache, and not
+    /// before: only then may the caller delete the file.
+    ///
+    /// As in a move, the content is sealed under a temporary name first, so a crash leaves what
+    /// the check at unlock removes, or at worst a duplicate in recovered (see `rename`). If a
+    /// step fails, Shrug or the file's group locks, or a program saves the file meanwhile, this
+    /// throws, and what `path` had here is still there.
+    ///
+    /// Returns what the file was when it was copied, for the caller to compare before deleting it.
+    func importFile(from url: URL, to path: String) throws -> FileStamp {
+        guard let cls = Store.fileClass(path), isInKnownGroup(path) else { throw ShrugError("Not in a Shrug folder") }
+        if let why = obstacle(path) { throw ShrugError(why) }
+        let before = rawEntry(path)
+        let folder = cls == .local ? paths.localStore : paths.objectStore
+        let temporary = folder.appendingPathComponent(".tmp-\(UUID().uuidString)")
+        let replaced = folder.appendingPathComponent(".tmp-\(UUID().uuidString)")
+        defer { for url in [temporary, replaced] { unlink(url.path) } }
+        let key = try contentKey(path, local: cls == .local)
+        let (size, exec, stamp) = try sealCopy(of: url, to: temporary, key: key, local: cls == .local)
+        moveStep?(.copied)
+
         let l = fileLock(path)
         l.lock()
         defer { l.unlock() }
-        let file = try open(path, writable: true)
-        guard willChange(path) else { throw ShrugError("Shrug locked before the file was saved") }
-        try file.truncate(to: 0)
-        var offset: Int64 = 0
-        while true {
-            let chunk = input.readData(ofLength: 1 << 20)
-            if chunk.isEmpty { break }
-            try file.write(offset: offset, data: chunk)
-            offset += Int64(chunk.count)
+        // Once Shrug has locked no entry is known, and a copy that is here would look like none.
+        let previous = try lock.withLock {
+            guard !closed else { throw ShrugError("Shrug locked before the file was saved") }
+            return entries[path]
         }
-        update(path) {
-            $0.size = file.size
-            if exec { $0.mode = 0o700 }
+        let changedHere = ShrugError("\(GroupPath.shown(path)) changed in ~/Shrug while \(paths.contract(url)) was being copied, so nothing was replaced")
+        guard previous?.gen == before?.gen else { throw changedHere }
+        guard FileStamp(url) == stamp else { throw changedWhileCopying(url) }
+        let replacing = previous.map { $0.kind == .file && hasLocalCopy(path, $0) } ?? false
+        if replacing {
+            guard willChange(path) else { throw ShrugError("Shrug locked before the file was saved") }
         }
-        save()
+        var e = newFile(path, mode: exec ? 0o700 : previous?.mode ?? 0o600)
+        e.size = size
+        let place = backingURL(path, e)
+        guard !replacing || link(place.path, replaced.path) == 0, Darwin.rename(temporary.path, place.path) == 0 else {
+            throw ShrugError("Can't rename a local copy: \(String(cString: strerror(errno)))")
+        }
+        moveStep?(.placed)
+        do {
+            try putOnDisk(folder, throughCache: false)
+            try commit(flush: true) {
+                // Its group is still unlocked, and not another one made under the same name.
+                guard try contentKey(path, local: cls == .local) == key else { throw changedHere }
+                if let why = obstacle(path) { throw ShrugError(why) }
+                return [(path, e)]
+            }
+        } catch {
+            if replacing { Darwin.rename(replaced.path, place.path) } else { unlink(place.path) }
+            throw error
+        }
+        moveStep?(.saved)
+        return stamp
+    }
+
+    /// Which file is at a path (through a link, the one it leads to), and when it last changed:
+    /// another after every save, whether a program writes into the file or replaces it.
+    struct FileStamp: Equatable {
+        private let fields: [Int]
+
+        init(_ st: stat) {
+            fields = [Int(st.st_dev), Int(truncatingIfNeeded: st.st_ino), Int(st.st_size), st.st_mtimespec.tv_sec,
+                      st.st_mtimespec.tv_nsec, st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec]
+        }
+
+        init?(_ url: URL) {
+            var st = stat()
+            guard stat(url.path, &st) == 0 else { return nil }
+            self.init(st)
+        }
+    }
+
+    private func changedWhileCopying(_ url: URL) -> ShrugError {
+        ShrugError("\(paths.contract(url)) changed while Shrug was copying it, so it was left as it was")
+    }
+
+    /// Seals a copy of a real file's content into a new file at `temporary` (`local`: as local/
+    /// keeps it), and puts it on the disk, through its cache. The copy is checked against the
+    /// file, read once more. Returns the content's size, whether the file is executable, and what
+    /// the file was before it was read.
+    private func sealCopy(of url: URL, to temporary: URL, key: SymmetricKey, local: Bool) throws
+        -> (size: Int64, exec: Bool, stamp: FileStamp) {
+        let unreadable = ShrugError("Can't read \(paths.contract(url))")
+        var st = stat()
+        guard stat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              let input = FileHandle(forReadingAtPath: url.path), fstat(input.fileDescriptor, &st) == 0 else { throw unreadable }
+        defer { try? input.close() }
+        func next() throws -> Data {
+            // What each read leaves behind goes at once: a large file would fill the memory.
+            do { return try autoreleasepool { try input.read(upToCount: 1 << 20) ?? Data() } } catch { throw unreadable }
+        }
+        let prefix = local ? Data() : ObjectFormat.blankPrefix()
+        guard FileManager.default.createFile(atPath: temporary.path, contents: prefix,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw ShrugError("Cannot create a file in ~/.shrug")
+        }
+        let copy = try EncryptedFile(url: temporary, master: key, writable: true, base: Int64(prefix.count))
+        while case let chunk = try next(), !chunk.isEmpty { try copy.write(offset: copy.size, data: chunk) }
+
+        guard (try? input.seek(toOffset: 0)) != nil else { throw unreadable }
+        var same: Int64 = 0
+        while case let chunk = try next(), !chunk.isEmpty {
+            guard try copy.read(offset: same, count: chunk.count) == chunk else { throw changedWhileCopying(url) }
+            same += Int64(chunk.count)
+        }
+        guard same == copy.size else { throw changedWhileCopying(url) }
+        try putOnDisk(temporary, throughCache: true)
+        return (copy.size, st.st_mode & 0o100 != 0, FileStamp(st))
     }
 }

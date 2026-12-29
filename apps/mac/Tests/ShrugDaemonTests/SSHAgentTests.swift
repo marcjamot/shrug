@@ -4,21 +4,22 @@ import XCTest
 @testable import ShrugSSH
 import ShrugNFS
 
-/// Signing in with a key that stays in Shrug: which keys ssh is offered, and what a signature takes.
-final class SSHAgentTests: ShrugTestCase {
-    let deploy = "prod/synced/ssh/deploy"
-    let challenge = Data("sign this".utf8)
-    var old: SSHPublicKey { get throws { try SSHPrivateKey(contents: fixture("ed25519")).publicKey } }
-    var new: SSHPublicKey { get throws { try SSHPrivateKey(contents: fixture("another")).publicKey } }
+/// Macs with SSH keys, and the ssh that wants to sign in with them.
+extension ShrugTestCase {
+    var deploy: String { "prod/synced/ssh/deploy" }
+    var challenge: Data { Data("sign this".utf8) }
+    var old: SSHPublicKey { get throws { try SSHPrivateKey(contents: sshFixture("ed25519")).publicKey } }
+    var new: SSHPublicKey { get throws { try SSHPrivateKey(contents: sshFixture("another")).publicKey } }
 
-    func fixture(_ name: String) throws -> Data {
+    func sshFixture(_ name: String) throws -> Data {
         try Data(contentsOf: Bundle.module.url(forResource: "Fixtures", withExtension: nil)!.appendingPathComponent("ssh/\(name)"))
     }
 
     /// A Mac with a key in prod, which is locked again, and a window.
-    func macWithKey(_ answer: @escaping (AccessQuestion) -> AccessAnswer? = { _ in .deny }) throws -> (Mac, FakeTouchID, FakePrompter) {
-        let (a, touch) = try macWithProd()
-        try put(fixture("ed25519"), a, deploy)
+    func macWithKey(_ key: String = "ed25519", at path: String = "prod/synced/ssh/deploy", screen: ScreenWatch = ScreenWatch { nil },
+                    _ answer: @escaping (AccessQuestion) -> AccessAnswer? = { _ in .deny }) throws -> (Mac, FakeTouchID, FakePrompter) {
+        let (a, touch) = try macWithProd(screen: screen)
+        try put(sshFixture(key), a, path)
         a.sync()
         a.engine.agent.tick()
         _ = try a.engine.lockGroup("prod")
@@ -40,24 +41,27 @@ final class SSHAgentTests: ShrugTestCase {
             program(90, "/usr/bin/ssh"), program(80, "/usr/bin/git"), program(70, "/System/Applications/Utilities/Terminal.app/Terminal"),
         ], terminal: .init(device: tab, leader: 60, leaderStarted: 60, name: "ttys00\(tab)"), signer: .apple)
     }
+}
 
+/// Signing in with a key that stays in Shrug: which keys ssh is offered, and what a signature takes.
+final class SSHAgentTests: ShrugTestCase {
     func isLocked(_ m: Mac) -> Bool { m.engine.status().open == [] && groups(m) == [GroupInfo(name: "prod", unlocked: false)] }
 
     // MARK: - What is offered
 
     func testAKeyIsOfferedByItsPlaceAlsoWhileItsGroupIsLocked() throws {
         let (a, touch, window) = try macWithKey()
-        for (path, content) in [("synced/ssh/config", Data("Host *".utf8)), ("synced/ssh/id.pub", try fixture("ed25519.pub")),
-                                ("remote/ssh/far", try fixture("another")), ("synced/ssh/old/id", try fixture("another"))] {
+        for (path, content) in [("synced/ssh/config", Data("Host *".utf8)), ("synced/ssh/id.pub", try sshFixture("ed25519.pub")),
+                                ("synced/id", try sshFixture("another")), ("synced/ssh/old/id", try sshFixture("another"))] {
             try put(content, a, path)
         }
         func offered() -> [String] { a.engine.agent.identities().map(\.comment) }
         XCTAssertEqual(a.engine.agent.identities(), [try SSHPublicKey(blob: old.blob, comment: "\(home(a))/\(deploy)")])
 
-        try put(fixture("another"), a, "local/ssh/id")
+        try put(sshFixture("another"), a, "local/ssh/id")
         XCTAssertEqual(offered(), ["\(home(a))/default/local/ssh/id", "\(home(a))/\(deploy)"])
         // The same key twice is one key, and the one that can be used without asking.
-        try put(fixture("ed25519"), a, "synced/ssh/copy")
+        try put(sshFixture("ed25519"), a, "synced/ssh/copy")
         XCTAssertEqual(offered(), ["\(home(a))/default/local/ssh/id", "\(home(a))/default/synced/ssh/copy"])
         for path in ["local/ssh/id", "synced/ssh/copy"] { try a.remove(path) }
         XCTAssertEqual(offered(), ["\(home(a))/\(deploy)"])
@@ -84,37 +88,116 @@ final class SSHAgentTests: ShrugTestCase {
         XCTAssertTrue(isLocked(again))
     }
 
-    func testAKeyWithAPassphraseIsNotOfferedAndYouAreToldOnce() throws {
+    func testAKeyWhosePassphraseCantBeUsedIsNotOfferedAndYouAreToldOnce() throws {
         let (a, _, _) = try macWithKey()
-        try put(fixture("passphrase"), a, "synced/ssh/my key")
-        let file = "\(home(a))/default/synced/ssh/my"
+        let path = "synced/ssh/my key", file = "\(home(a))/default/synced/ssh/my"
+        let notice = "\(file) key has a passphrase in a format that Shrug doesn't support, so its SSH agent can't offer the key. To convert it, "
+            + "run 'ssh-keygen -p -f \(file)\\ key'. You can keep the same passphrase, or leave the new one empty to remove it."
+        try put(sshFixture("passphrase_pem"), a, path)
         a.engine.tick()
         XCTAssertTrue(eventually { !a.engine.status().notices.isEmpty })
-        XCTAssertEqual(a.engine.status().notices, [
-            "\(file) key has a passphrase, so Shrug's SSH agent can't offer it. Shrug already encrypts the file, so you can remove "
-                + "the passphrase with 'ssh-keygen -p -f \(file)\\ key', or keep using the file directly.",
-        ])
+        XCTAssertEqual(a.engine.status().notices, [notice])
         XCTAssertEqual(a.engine.agent.identities().count, 1)
         _ = a.engine.clearNotices()
         a.sync() // uploaded, it's another version of the file
         a.engine.agent.tick()
         XCTAssertEqual(a.engine.status().notices, [])
+
+        // Each time it becomes so again.
+        for _ in 0..<2 {
+            try a.write(path, sshFixture("another"))
+            XCTAssertEqual(a.engine.agent.identities().count, 2)
+            XCTAssertEqual(a.engine.status().notices, [], "no longer true")
+            try a.write(path, sshFixture("passphrase_pem"))
+            XCTAssertEqual(a.engine.agent.identities().count, 1)
+            XCTAssertEqual(a.engine.status().notices, [notice])
+        }
+    }
+
+    /// What Shrug noted about these files before it could use them.
+    func testKeysThatCouldNotBeUsedBeforeAreLookedAtAgain() throws {
+        let (a, _, _) = try macWithKey("passphrase")
+        try put(sshFixture("passphrase"), a, "synced/ssh/id")
+        a.sync()
+        let old = ["synced/ssh/id", deploy].map { path in
+            let e = a.store.entry(path)!
+            return "{\"path\":\"\(path)\",\"seen\":\"\(e.gen) \(e.size) \(e.mtime.timeIntervalSince1970) \(e.version ?? "")\","
+                + "\"toldOfPassphrase\":true,\"toldOfLink\":false}"
+        }
+        let records = try JSONFile.decode([SSHKeyRecord].self, from: Data("[\(old.joined(separator: ","))]".utf8))
+        let notice = "\(home(a))/default/synced/ssh/id has a passphrase, so Shrug's SSH agent can't offer it. Shrug already encrypts the file, "
+            + "so you can remove the passphrase with 'ssh-keygen -p -f \(home(a))/default/synced/ssh/id', or keep using the file directly."
+        a.engine.updateState {
+            $0.sshKeys = records
+            $0.notices = [notice]
+        }
+
+        XCTAssertEqual(a.engine.agent.identities().map(\.comment), ["\(home(a))/default/synced/ssh/id"], "prod is locked")
+        XCTAssertEqual(a.engine.status().notices, [])
+        try a.remove("synced/ssh/id")
+        try a.engine.unlockGroup("prod", password: password)
+        XCTAssertEqual(a.engine.agent.identities(), [try SSHPublicKey(blob: new.blob, comment: "\(home(a))/\(deploy)")])
+    }
+
+    func testKeysInRemoteAreOfferedOnceTheyHaveBeenFetched() throws {
+        let far = "prod/remote/ssh/far"
+        let (a, _, _) = try macWithKey("another", at: far)
+        let storage = BusyStorage(FolderStorage(root: bucket))
+        a.engine.makeStorage = { _, _ in storage }
+        func offered() -> [String] { a.engine.agent.identities().map(\.comment) }
+        // As another Mac's file, which this one hasn't seen before.
+        func forget() throws {
+            a.engine.lockNow("test")
+            try a.engine.unlock(password: password)
+            a.engine.updateState { $0.sshKeys = nil }
+        }
+        try forget()
+        try put(bytes(Int(Agent.maxKeySize) + 1), a, "remote/ssh/dump")
+        a.sync()
+        a.engine.agent.tick()
+        try offline { XCTAssertFalse(isRefused(a.fs.read(try a.lookup("remote/ssh/dump"), offset: 0, count: 1, a.ctx)), "it wasn't fetched") }
+        XCTAssertEqual(offered(), [], "prod is locked")
+
+        try a.engine.unlockGroup("prod", password: password)
+        XCTAssertEqual(offered(), [], "listing doesn't fetch")
+        offline { a.engine.agent.tick() }
+        a.engine.agent.tick()
+        XCTAssertEqual(offered(), [], "the storage couldn't be reached a moment ago")
+        time.advance(Agent.fetchPause)
+        // The storage takes its time, and nobody waits for it.
+        storage.after(.get) { XCTAssertEqual(try? AskingTests.Running { offered() }.value(), []) }
+        a.engine.agent.tick()
+        XCTAssertEqual(offered(), ["\(home(a))/\(far)"])
+
+        // Also once it's locked, or gone from the storage.
+        _ = try a.engine.lockGroup("prod")
+        offline { a.engine.agent.tick() }
+        XCTAssertEqual(offered(), ["\(home(a))/\(far)"])
+
+        // Locked while it's on its way: it isn't kept, and nothing is learned from it.
+        try forget()
+        try a.engine.unlockGroup("prod", password: password)
+        storage.after(.get) { _ = try? a.engine.lockGroup("prod") }
+        a.engine.agent.tick()
+        XCTAssertEqual(offered(), [])
+        try a.engine.unlockGroup("prod", password: password)
+        try offline { XCTAssertThrowsError(try a.read(far)) }
     }
 
     func testALinkThatGetsInTheAgentsWayIsToldOnce() throws {
         let (a, _, _) = try macWithKey()
         try a.engine.unlockGroup("prod", password: nil)
         _ = try a.engine.use("work")
-        for (name, group) in [("id", "default"), ("server", "prod")] {
-            try a.putHome(".ssh/\(name)", String(decoding: fixture("another"), as: UTF8.self))
-            _ = try a.engine.add(path: a.home(".ssh/\(name)").path, target: nil, cls: nil, group: group)
+        for (name, group, folder) in [("id", "default", nil), ("server", "prod", nil), ("far", "prod", FileClass.remote)] {
+            try a.putHome(".ssh/\(name)", String(decoding: sshFixture("another"), as: UTF8.self))
+            _ = try a.engine.add(path: a.home(".ssh/\(name)").path, target: nil, cls: folder, group: group)
         }
         a.engine.agent.tick()
-        XCTAssertEqual(a.engine.status().notices, [
-            "~/.ssh/server is a link to an SSH key in prod. ssh opens that file before it asks Shrug's SSH agent, so you're asked "
-                + "about the file first. To sign in without the key leaving Shrug, run 'shrug remove ~/.ssh/server' and point ssh "
-                + "at ~/.shrug/agent.sock (see the README).",
-        ])
+        XCTAssertEqual(a.engine.status().notices, ["~/.ssh/far", "~/.ssh/server"].map {
+            "\($0) is a link to an SSH key in prod. ssh opens that file before it asks Shrug's SSH agent, so you're asked "
+                + "about the file first. To sign in without the key leaving Shrug, run 'shrug remove \($0)' and point ssh "
+                + "at ~/.shrug/agent.sock (see the README)."
+        })
         _ = a.engine.clearNotices()
         a.sync()
         a.engine.agent.tick()
@@ -140,7 +223,7 @@ final class SSHAgentTests: ShrugTestCase {
         XCTAssertEqual(window.questions.count, 3)
 
         // In the default group nothing is asked.
-        try put(fixture("another"), a, "synced/ssh/id")
+        try put(sshFixture("another"), a, "synced/ssh/id")
         XCTAssertNotNil(agent.sign(challenge, with: try new.blob, for: ssh()))
         XCTAssertEqual(window.questions.count, 3)
         XCTAssertEqual(a.engine.status().received?.last?.path, "default/synced/ssh/id")
@@ -166,7 +249,7 @@ final class SSHAgentTests: ShrugTestCase {
     func testAnotherComputerIsAlwaysAskedAboutWhateverIsOpen() throws {
         let (a, touch, window) = try macWithKey()
         let agent = a.engine.agent!
-        try put(fixture("another"), a, "synced/ssh/id")
+        try put(sshFixture("another"), a, "synced/ssh/id")
         try a.engine.unlockGroup("prod", password: password)
         a.engine.access.isRunning = { _, _ in true }
         func sign(_ key: SSHPublicKey, forwarded: Bool = true) -> Data? {
@@ -229,6 +312,28 @@ final class SSHAgentTests: ShrugTestCase {
         XCTAssertEqual(window.questions.count, 2)
     }
 
+    /// Fetched for one signature, and refused where it can't be.
+    func testAKeyInRemoteIsFetchedForEachSignature() throws {
+        let far = "prod/remote/ssh/far"
+        let (a, _, window) = try macWithKey("another", at: far) { _ in .allow(.once, .fingerprint) }
+        try a.engine.unlockGroup("prod", password: password)
+        try offline {
+            a.engine.replicator.forget() // as after a restart
+            XCTAssertNil(a.engine.agent.sign(challenge, with: try new.blob, for: ssh()))
+        }
+        XCTAssertEqual(a.engine.status().lastEvent, "Couldn't sign for ssh: Can't reach the storage, and \(far) isn't on this Mac")
+
+        _ = try a.engine.lockGroup("prod")
+        for _ in 0..<2 {
+            try offline { XCTAssertNil(a.engine.agent.sign(challenge, with: try new.blob, for: ssh())) }
+            XCTAssertEqual(a.engine.status().lastEvent, "Can't reach the storage, and \(far) isn't on this Mac")
+            time.advance(Asking.cooldown + 1)
+            XCTAssertTrue(try new.isValid(signature: XCTUnwrap(a.engine.agent.sign(challenge, with: try new.blob, for: ssh())), of: challenge))
+        }
+        XCTAssertEqual(window.questions.count, 4)
+        XCTAssertEqual(a.engine.status().received?.map(\.path), [far])
+    }
+
     func testALockOrAProgramThatChangedGetsNoSignature() throws {
         let (a, touch, window) = try macWithKey { _ in .allow(.once, .fingerprint) }
         let agent = a.engine.agent!
@@ -255,7 +360,7 @@ final class SSHAgentTests: ShrugTestCase {
 
     func testAKeyReplacedOnAnotherMacNeedsANewApproval() throws {
         let (a, _) = try macWithProd()
-        try put(fixture("ed25519"), a, deploy)
+        try put(sshFixture("ed25519"), a, deploy)
         a.sync()
         let (b, _) = try joining()
         b.sync()
@@ -267,7 +372,7 @@ final class SSHAgentTests: ShrugTestCase {
         XCTAssertNotNil(b.engine.agent.sign(challenge, with: try old.blob, for: ssh()))
         XCTAssertEqual(b.engine.status().open?.map(\.path), [deploy])
 
-        try a.write(deploy, fixture("another"))
+        try a.write(deploy, sshFixture("another"))
         a.sync()
         b.sync()
         XCTAssertTrue(isLocked(b))

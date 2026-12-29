@@ -1,14 +1,14 @@
 import AppKit
 import ShrugDaemon
 
-/// The window that asks how much to open when a program wants a file of a locked group. It draws
-/// an `AccessQuestion` and hands back what the owner chose; when to ask, and what an answer opens,
-/// is decided in `Asking`.
+/// The window that asks how much to open when a program wants a file of a locked group, and for the
+/// passphrase of an SSH key. It draws an `AccessQuestion` and hands back what the owner chose; when
+/// to ask, and what an answer opens, is decided in `Asking`.
 ///
 /// It turns up while the owner is busy with something else, so nothing meant for another program
 /// may answer it. It comes to the front without taking the keyboard, which it takes once nobody
 /// has typed for a second. Allow can't be clicked in the first second, and Return never presses it
-/// (except after typing the Shrug password). Escape is Don't Allow.
+/// (except after typing a password). Escape is Don't Allow.
 final class PromptWindow: AccessPrompter {
     static let settling: TimeInterval = 1
 
@@ -103,7 +103,9 @@ final class QuestionView: NSView {
     private let question: AccessQuestion
     private let answer: (AccessAnswer) -> Void
     private var choices: [NSButton] = []
+    /// For the Shrug password, or the SSH key's passphrase.
     private let password = NSSecureTextField()
+    private var isTyped: Bool { question.proof != .fingerprint }
     private let allow = NSButton()
     private let waitingLabel = NSTextField(labelWithString: "")
 
@@ -114,7 +116,7 @@ final class QuestionView: NSView {
         waitingLabel.isHidden = count == 0
     }
 
-    var firstControl: NSView? { question.passwordOnly ? password : choices.first { $0.state == .on } }
+    var firstControl: NSView? { isTyped ? password : choices.first { $0.state == .on } }
 
     init(_ question: AccessQuestion, answer: @escaping (AccessAnswer) -> Void) {
         self.question = question
@@ -139,14 +141,17 @@ final class QuestionView: NSView {
             text.addArrangedSubview(label(detail, font: .systemFont(ofSize: NSFont.smallSystemFontSize)))
         }
         text.setCustomSpacing(16, after: text.arrangedSubviews[text.arrangedSubviews.count - 1])
-        let options = optionList()
-        text.addArrangedSubview(options)
-
-        if question.passwordOnly {
+        if !question.options.isEmpty {
+            let options = optionList()
+            text.addArrangedSubview(options)
             text.setCustomSpacing(16, after: options)
-            text.addArrangedSubview(label("Touch ID can't be used for this right now. Enter your Shrug password."))
-            password.placeholderString = "Shrug password"
-            password.cell?.setAccessibilityLabel("Shrug password")
+        }
+
+        if isTyped {
+            text.addArrangedSubview(label(question.instruction ?? ""))
+            let name = question.proof == .passphrase ? "Passphrase" : "Shrug password"
+            password.placeholderString = name
+            password.cell?.setAccessibilityLabel(name)
             password.widthAnchor.constraint(equalToConstant: 260).isActive = true
             text.addArrangedSubview(password)
             if let problem = question.problem {
@@ -162,14 +167,14 @@ final class QuestionView: NSView {
 
         let deny = NSButton(title: "Don't Allow", target: self, action: #selector(denied))
         deny.keyEquivalent = "\u{1b}"
-        allow.title = question.passwordOnly ? "Allow" : "Allow with Touch ID…"
+        allow.title = isTyped ? "Allow" : "Allow with Touch ID…"
         allow.bezelStyle = .rounded
         allow.target = self
         allow.action = #selector(allowed)
         allow.isEnabled = false
         // Return does nothing while there is only something to choose.
         allow.keyEquivalent = "\r"
-        allow.keyEquivalentModifierMask = question.passwordOnly ? [] : .command
+        allow.keyEquivalentModifierMask = isTyped ? [] : .command
         let buttons = NSStackView(views: [deny, allow])
         buttons.spacing = 10
 
@@ -249,8 +254,10 @@ final class QuestionView: NSView {
 
     @objc private func allowed() {
         let choice = choices.firstIndex { $0.state == .on }.map { question.options[$0].choice } ?? question.selected
-        guard question.passwordOnly else { return answer(.allow(choice, .fingerprint)) }
-        guard !password.stringValue.isEmpty else { return }
-        answer(.allow(choice, .password(password.stringValue)))
+        guard isTyped else { return answer(.allow(choice, .fingerprint)) }
+        let typed = password.stringValue
+        guard !typed.isEmpty else { return }
+        password.stringValue = ""
+        answer(question.proof == .passphrase ? .passphrase(typed) : .allow(choice, .password(typed)))
     }
 }

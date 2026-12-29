@@ -2,7 +2,7 @@
 
 22 December 2026, at commit `a450fdb`.
 
-> **Update, same day:** features 1 and 2 are now built, and so is the fix for problem 1. None of it is committed yet. The [README](../README.md#locked-groups) describes how it works. The rest of this document describes Shrug as it was before.
+> **Update, same day:** features 1 and 2 are now built, and so is the fix for problem 1. All of it is in commit `6693808`. The [README](../README.md#locked-groups) describes how it works. The rest of this document describes Shrug as it was before.
 
 ## In short
 
@@ -83,13 +83,13 @@ The model is simple and fits the job: one list of files by path, where the path 
 
 ### Problems to fix
 
-**High**: fixed on 22 December, not yet committed
+**High**: fixed on 22 December
 
 | # | Problem | When it happens |
 |---|---|---|
 | 1 | **Lost writes in `remote/`.** Several writes at once to a file that isn't on this Mac can overwrite each other, with no error. It lost data in 14 of 30 test rounds. | Changing a larger file in place, such as a database |
 
-**Medium**
+**Medium**: 2, 3, 9 and 11 fixed on 29 December
 
 | # | Problem | When it happens |
 |---|---|---|
@@ -102,6 +102,7 @@ The model is simple and fits the job: one list of files by path, where the path 
 | 8 | One unsent file in a locked group holds up link changes and deletes for everything | Shrug locks before the upload |
 | 9 | If a program replaces a link to a `remote/` file that isn't on this Mac, the new file never syncs. It stays in your home folder, and the message is unclear | A program saves by swapping the file |
 | 10 | Shrug can remember the wrong size for a file, which can make it unreadable on this Mac. Other Macs get it right | A write lands in the middle of a rename |
+| 11 | A save that replaces a file can delete it, and its link, on every Mac | Shrug locks, or can't save its list of files, in the middle of the save |
 
 **Worth knowing**
 

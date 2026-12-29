@@ -140,6 +140,7 @@ final class Access {
     /// Shrug locks. Called with `engine.lock` held, so no unlock can come between Shrug locking
     /// and this; `Engine.lockNow` drops what macOS and the replicator keep.
     func lockAll() {
+        defer { engine.agent.locked { _ in true } }
         lock.lock()
         defer { lock.unlock() }
         _locks += 1
@@ -151,14 +152,24 @@ final class Access {
 
     /// Whether any file of the group was open by itself.
     @discardableResult
-    func lock(group: String) -> Bool { !remove(ownerLocked: true) { GroupPath.group(of: $0.path) == group }.isEmpty }
+    func lock(group: String) -> Bool {
+        defer { engine.agent.locked { GroupPath.group(of: $0) == group } }
+        return !remove(ownerLocked: true) { GroupPath.group(of: $0.path) == group }.isEmpty
+    }
 
     /// Whether the file was open.
     @discardableResult
-    func lock(path: String) -> Bool { !remove(ownerLocked: true) { $0.path == path }.isEmpty }
+    func lock(path: String) -> Bool {
+        defer { engine.agent.locked { $0 == path } }
+        return !remove(ownerLocked: true) { $0.path == path }.isEmpty
+    }
 
     /// Ends one entry of the list, and returns the path it was for.
-    func revoke(_ id: Int) -> String? { remove { $0.id == id }.first?.path }
+    func revoke(_ id: Int) -> String? {
+        let path = remove { $0.id == id }.first?.path
+        if let path { engine.agent.locked { $0 == path } }
+        return path
+    }
 
     /// Ends what was open for a few seconds or for a terminal, once that is over.
     func expire() {

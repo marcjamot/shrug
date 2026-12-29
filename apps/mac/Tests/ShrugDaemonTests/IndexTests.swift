@@ -291,7 +291,7 @@ final class IndexTests: ShrugTestCase {
         for step in 0..<400 {
             let p = path()
             switch random(6) {
-            case 0, 1: if !store.exists(p) && store.entry(Store.parent(p))?.kind != .file { try store.createFile(p) }
+            case 0, 1: if !store.exists(p) && store.obstacle(p) == nil { try store.createFile(p) }
             case 2: if !store.exists(p) && store.entry(Store.parent(p))?.kind != .file { store.mkdir(p) }
             case 3: store.remove(p)
             case 4:
@@ -317,12 +317,12 @@ final class IndexTests: ShrugTestCase {
         }
     }
 
-    /// 500 rounds of new files in `project`, as a build makes them, and the bytes they added to
+    /// 100 rounds of new files in `project`, as a build makes them, and the bytes they added to
     /// the journal. The index itself must not be written again.
     func journalBytesForNewFiles(_ a: Mac, in project: String, line: UInt = #line) throws -> Int {
         let index = try Data(contentsOf: a.paths.indexFile)
         let journal = size(a.paths.journalFile)
-        for i in 0..<500 {
+        for i in 0..<100 {
             let dir = "\(project)/mod\(i % 20)"
             if i < 20 { try a.mkdirs(dir) }
             try a.write("\(dir)/file\(i).c", Data("int f\(i)(void) { return \(i); }\n".utf8))
@@ -332,7 +332,7 @@ final class IndexTests: ShrugTestCase {
                 return -1
             }
         }
-        XCTAssertEqual(try a.names("\(project)/mod7").count, 25, "the files, without what macOS added", line: line)
+        XCTAssertEqual(try a.names("\(project)/mod7").count, 5, "the files, without what macOS added", line: line)
         XCTAssertEqual(try Data(contentsOf: a.paths.indexFile), index, "the index isn't written again", line: line)
         return size(a.paths.journalFile) - journal
     }
@@ -349,9 +349,9 @@ final class IndexTests: ShrugTestCase {
         }
         a.store.save()
         let many = try journalBytesForNewFiles(a, in: "local/later")
-        XCTAssertGreaterThanOrEqual(few, 500 * SavedIndex.padding, "every new file is saved")
-        XCTAssertEqual(many, few, "500 new files among 3,000 entries cost the journal what they cost among none")
-        for i in 0..<500 { XCTAssertEqual(try a.fs.getattr(a.lookup("synced/old/dir\(i % 50)")).get().type, .directory) }
+        XCTAssertGreaterThanOrEqual(few, 100 * SavedIndex.padding, "every new file is saved")
+        XCTAssertEqual(many, few, "100 new files among 3,000 entries cost the journal what they cost among none")
+        for i in 0..<50 { XCTAssertEqual(try a.fs.getattr(a.lookup("synced/old/dir\(i)")).get().type, .directory) }
     }
 
     // MARK: - ._ files

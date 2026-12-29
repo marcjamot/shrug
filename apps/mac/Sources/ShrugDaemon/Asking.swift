@@ -2,14 +2,15 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 import ShrugCore
+import ShrugSSH
 
 // MARK: - The question
 
 /// How much one answer opens, from a single use to a whole group.
 public enum AccessChoice: Sendable { case once, briefly, terminal, file, group }
 
-/// What the owner is asked when a program wants a file of a locked group. All of its words are
-/// here: a prompter only draws it.
+/// What the owner is asked when a program wants a file of a locked group, or a signature with an SSH
+/// key that has a passphrase. All of its words are here: a prompter only draws it.
 public struct AccessQuestion: Sendable {
     public struct Option: Sendable {
         public let choice: AccessChoice
@@ -23,6 +24,15 @@ public struct AccessQuestion: Sendable {
         }
     }
 
+    /// What an answer takes.
+    public enum Proof: Sendable {
+        case fingerprint
+        /// No fingerprint can answer.
+        case password
+        /// The SSH key's. There is nothing to choose.
+        case passphrase
+    }
+
     public let headline: String
     public let details: [String]
     /// The narrowest first.
@@ -32,19 +42,23 @@ public struct AccessQuestion: Sendable {
     public let selected: AccessChoice
     /// How many other questions wait behind this one.
     public let waiting: Int
-    /// No fingerprint can answer: the Shrug password is asked for instead.
-    public let passwordOnly: Bool
-    /// Why the password given before didn't do.
+    public let proof: Proof
+    /// What to type, if anything.
+    public let instruction: String?
+    /// Why what was typed before didn't do.
     public let problem: String?
 
+    public var passwordOnly: Bool { proof == .password }
+
     public init(headline: String, details: [String], options: [Option], selected: AccessChoice, waiting: Int = 0,
-                passwordOnly: Bool = false, problem: String? = nil) {
+                proof: Proof = .fingerprint, instruction: String? = nil, problem: String? = nil) {
         self.headline = headline
         self.details = details
         self.options = options
         self.selected = selected
         self.waiting = waiting
-        self.passwordOnly = passwordOnly
+        self.proof = proof
+        self.instruction = instruction
         self.problem = problem
     }
 }
@@ -57,7 +71,7 @@ public enum AccessProof {
     case password(String)
 }
 
-public enum AccessAnswer { case allow(AccessChoice, AccessProof), deny }
+public enum AccessAnswer { case allow(AccessChoice, AccessProof), passphrase(String), deny }
 
 /// Shows one question at a time to the owner. Each call returns at once, without waiting for the
 /// main thread: that one may be locking Shrug meanwhile.
@@ -196,6 +210,8 @@ final class Asking {
         /// Where that program is and who signed it. Nil: it's the caller itself.
         let program: String?
         let use: AccessUse
+        /// It was approved, or needs no approval, and only lacks the passphrase of the SSH key.
+        var needsPassphrase = false
         /// `Asking.locks` when it came.
         let locks: Int
         let arrived = Date()
@@ -207,6 +223,9 @@ final class Asking {
             case .sign(_, _, let forwarded): Key(asker: caller?.asker, what: .signature(path, forwarded: forwarded))
             }
         }
+
+        /// Whether the file may be open to this Mac's programs: then it doesn't stay locked by a refusal.
+        var mayBeOpen: Bool { use.isForwarded || needsPassphrase }
     }
 
     /// Shown by the thread of the request that made it. Guarded by `state`.
@@ -426,17 +445,39 @@ final class Asking {
     }
 
     private func approval(for request: Request) throws -> Approval {
+        let isGiven = { [self] in given(request) != nil }
+        return try answered(request, isGiven: isGiven, {
+            given(request).map { Approval(permit: $0) { [self] in !hasLocked(since: request) && isGiven() } }
+        }, { try ask(request, until: $0) })
+    }
+
+    /// The passphrase of an SSH key that may sign, for a request that `secret` let through. It takes
+    /// its turn among the questions, and "No" holds as for those. `isOver` closes the window.
+    ///
+    /// `known` is the key as far as it can be had without asking, and `isKnown` whether that is worth
+    /// a try after another request was answered. `open` tries what the owner typed. It gets
+    /// `Access.locks` from when that was, and throws `SSHKeyError.wrongPassphrase` to ask again.
+    func passphrase<Key>(_ path: String, for caller: Caller, shownAs asker: String, use: AccessUse, isOver: @escaping () -> Bool,
+                         isKnown: @escaping () -> Bool, known: () throws -> Key?,
+                         open: (SecretBytes, _ stamp: Int) throws -> Key) throws -> Key {
+        let request = Request(path: path, group: GroupPath.group(of: path), caller: caller, asker: Engine.shown(asker), program: nil,
+                              use: use, needsPassphrase: true, locks: state.withLock { locks }, isGone: isOver)
+        return try answered(request, isGiven: isKnown, known, { try askPassphrase(request, until: $0, isKnown, open) })
+    }
+
+    /// `given` without asking, or else what `ask` returns, once it's this request's turn. If that is
+    /// nil, what is given is looked at again.
+    private func answered<Answer>(_ request: Request, isGiven: () -> Bool, _ given: () throws -> Answer?,
+                                  _ ask: (_ until: Date) throws -> Answer?) throws -> Answer {
         while true {
-            if let permit = given(request) {
-                return Approval(permit: permit) { [self] in !hasLocked(since: request) && given(request) != nil }
-            }
+            if let given = try given() { return given }
             try refuseIfJustRefused(request.key)
             if isAway(for: request) { throw Refused.away }
             // Browsing a locked group's folders would ask about every file passed.
             if request.caller == nil, engine.isPreviewer(reading: request.path, ifUnsure: true) { throw Refused.unneeded }
             let (question, isFirst) = try join(request)
             if isFirst {
-                if let once = try settle(question, request) { return once }
+                if let answer = try settle(question, request, isGiven: isGiven, ask) { return answer }
             } else {
                 let latest = request.caller == nil ? request.arrived.addingTimeInterval(ordinaryTime) : nil
                 try wait(request, by: latest) { question.isOver }
@@ -466,9 +507,10 @@ final class Asking {
         return (question, true)
     }
 
-    /// Waits for the question's turn, and asks it. The answer "once" is returned: it's for this
-    /// request only. Nil: look again, at what this or another answer opened.
-    private func settle(_ question: Question, _ request: Request) throws -> Approval? {
+    /// Waits for the question's turn, and asks it. An answer that is for this request only, like
+    /// "once", is returned. Nil: look again, at what this or another answer opened.
+    private func settle<Answer>(_ question: Question, _ request: Request, isGiven: () -> Bool,
+                                _ ask: (_ until: Date) throws -> Answer?) throws -> Answer? {
         var refused: Refused?
         defer {
             state.lock()
@@ -484,10 +526,10 @@ final class Asking {
             try takePrompt(by: latest) { try check(request) }
             defer { engine.promptLock.unlock() }
             // What was answered meanwhile may have opened it.
-            if given(request) != nil { return nil }
+            if isGiven() { return nil }
             let deadline = latest ?? Date().addingTimeInterval(directTime)
             guard deadline.timeIntervalSinceNow >= leastTime else { throw Refused.tooLate }
-            return try ask(request, until: deadline)
+            return try ask(deadline)
         } catch let e as Refused {
             if !e.othersWait { refused = e }
             throw e
@@ -511,8 +553,11 @@ final class Asking {
             if let prompter = engine.prompter {
                 let question = AccessQuestion(headline: headline(request), details: details(request, shrugToo: shrugToo),
                                               options: options, selected: choice, waiting: waitingBehind(),
-                                              passwordOnly: passwordOnly, problem: problem)
-                guard let given = try self.answer(to: question, from: prompter, request, until: deadline) else { return nil }
+                                              proof: passwordOnly ? .password : .fingerprint,
+                                              instruction: passwordOnly ? Asking.passwordInstruction : nil, problem: problem)
+                guard let given = try self.answer(to: question, from: prompter, request, until: deadline, unless: {
+                    given(request) != nil
+                }) else { return nil }
                 answer = given
             } else if passwordOnly {
                 // Asked for a fingerprint already, and the owner wanted to give the password instead.
@@ -542,10 +587,33 @@ final class Asking {
         }
     }
 
-    /// Shows the question and waits for its answer. Nil: it's no longer needed, because the file
-    /// was opened by hand meanwhile.
+    /// Asks the owner for the key's passphrase until it's the right one. Called with `promptLock` held.
+    private func askPassphrase<Key>(_ request: Request, until deadline: Date, _ isKnown: () -> Bool,
+                                    _ open: (SecretBytes, _ stamp: Int) throws -> Key) throws -> Key? {
+        guard let prompter = engine.prompter else { throw stayedLocked(request, .no) }
+        var problem: String?
+        while true {
+            try check(request)
+            let question = AccessQuestion(headline: headline(request), details: details(request, shrugToo: false), options: [],
+                                          selected: .once, waiting: waitingBehind(), proof: .passphrase,
+                                          instruction: passphraseInstruction(request), problem: problem)
+            guard let answer = try answer(to: question, from: prompter, request, until: deadline, unless: isKnown) else { return nil }
+            guard case .passphrase(let text) = answer else { throw stayedLocked(request, .no) }
+            do {
+                return try open(SecretBytes(text), try stamp(request))
+            } catch let e as SSHKeyError where e == .wrongPassphrase {
+                problem = e.description
+            } catch is CancellationError {
+                try check(request)
+                throw Refused.unneeded
+            }
+        }
+    }
+
+    /// Shows the question and waits for its answer. Nil: it's no longer needed, because what it's
+    /// about `isGiven`: the file was opened by hand meanwhile.
     private func answer(to question: AccessQuestion, from prompter: AccessPrompter, _ request: Request,
-                        until deadline: Date) throws -> AccessAnswer? {
+                        until deadline: Date, unless isGiven: () -> Bool) throws -> AccessAnswer? {
         var given: AccessAnswer?
         prompter.show(question) { [state] answer in
             state.lock()
@@ -562,7 +630,7 @@ final class Asking {
             state.unlock()
             try check(request)
             if let answer { return answer }
-            if self.given(request) != nil { return nil }
+            if isGiven() { return nil }
             if deadline <= Date() { throw stayedLocked(request, .nobodyAnswered) }
             let behind = waitingBehind()
             if behind != told { prompter.waiting(behind) }
@@ -710,8 +778,8 @@ final class Asking {
         let name = Engine.shown(GroupPath.shown(request.path))
         let tried = request.caller == nil ? "a program tried to read it" : "\(request.asker) asked for it"
         // The file may be open to this Mac's programs: then it didn't stay locked.
-        let (said, line) = request.use.isForwarded
-            ? ("Didn't let \(request.asker) sign with \(name)", "refused to sign for another computer")
+        let (said, line) = request.mayBeOpen
+            ? ("Didn't let \(request.asker) sign with \(name)", "refused to sign with an SSH key")
             : ("\(name) stayed locked: \(tried)", "a file stayed locked")
         engine.event(event ?? said, log: line)
         return refused
@@ -733,7 +801,7 @@ final class Asking {
     }
 
     private func isAway(for request: Request) -> Bool {
-        isAway(event: request.use.isForwarded
+        isAway(event: request.mayBeOpen
             ? "Didn't let \(request.asker) sign with \(Engine.shown(GroupPath.shown(request.path))) while you were away"
             : "Stayed locked while you were away: \(why(request).then)")
     }
@@ -778,11 +846,19 @@ extension Asking {
         return Why(now: asked, then: asked)
     }
 
+    static let passwordInstruction = "Touch ID can't be used for this right now. Enter your Shrug password."
+
+    private func passphraseInstruction(_ request: Request) -> String {
+        "Enter the key's passphrase. Shrug keeps it only in memory, until "
+            + (request.group.map { "you lock the key or the group \($0), Shrug locks, " } ?? "Shrug locks ") + "or the key file changes."
+    }
+
     private func headline(_ request: Request) -> String {
-        switch request.use {
+        let key = "an SSH key" + (request.needsPassphrase ? " that has a passphrase" : "")
+        return switch request.use {
         case .read, .run: "\(request.caller == nil ? "A program" : request.asker) wants to read a file in a locked group"
-        case .sign(let user?, _, _): "\(request.asker) wants to sign in as \(Engine.shown(user, limit: 40)) with an SSH key"
-        case .sign: "\(request.asker) wants to sign data with an SSH key"
+        case .sign(let user?, _, _): "\(request.asker) wants to sign in as \(Engine.shown(user, limit: 40)) with \(key)"
+        case .sign: "\(request.asker) wants to sign data with \(key)"
         }
     }
 
@@ -802,8 +878,8 @@ extension Asking {
         details.append("Asked by: \(caller.origin)")
         details.append("Program: \(request.program ?? caller.described(caller.chain[0]))")
         if request.use.isForwarded {
-            details.append("The request comes through a server you're signed in to (agent forwarding), "
-                + "so Once is the only choice.")
+            details.append("The request comes through a server you're signed in to (agent forwarding)"
+                + (request.needsPassphrase ? "." : ", so Once is the only choice."))
         }
         if shrugToo {
             details.append("Shrug is locked. Allowing this also unlocks Shrug, which opens the default group to every program.")

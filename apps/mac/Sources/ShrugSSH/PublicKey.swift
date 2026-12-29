@@ -37,6 +37,9 @@ public struct SSHPublicKey: Hashable {
         "SHA256:" + Data(SHA256.hash(data: plainBlob)).base64EncodedString().replacingOccurrences(of: "=", with: "")
     }
 
+    /// Of a type that can be used here, without a certificate around it.
+    var isPlain: Bool { SSHPublicKey.fieldCount(type) != nil }
+
     /// Fields after the type, for the types that can be checked here.
     private static func fieldCount(_ type: String) -> Int? {
         switch type {

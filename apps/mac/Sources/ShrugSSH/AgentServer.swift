@@ -6,7 +6,7 @@ import Foundation
 /// can connect. Every connection has its own thread, so one waiting for the user to answer
 /// never blocks others.
 public final class SSHAgentServer {
-    private enum Message {
+    enum Message {
         static let failure: UInt8 = 5
         static let requestIdentities: UInt8 = 11
         static let identitiesAnswer: UInt8 = 12
@@ -47,7 +47,7 @@ public final class SSHAgentServer {
     deinit { stop() }
 
     public func start() throws {
-        let fd = try listeningSocket()
+        let fd = try SSHAgentServer.listeningSocket(at: socketPath)
         // Never block in accept() if a waiting connection went away in the meantime.
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue(label: "shrug.ssh.accept"))
@@ -84,7 +84,7 @@ public final class SSHAgentServer {
         for connection in open { shutdown(connection.fd, SHUT_RDWR) }
     }
 
-    private func listeningSocket() throws -> Int32 {
+    static func listeningSocket(at socketPath: String) throws -> Int32 {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let path = Array(socketPath.utf8)

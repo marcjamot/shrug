@@ -99,7 +99,8 @@ extension Engine {
         ShrugError("\(name(file)) is larger than 1 MB. Open it in ~/Shrug instead.")
     }
 
-    private func contents(_ file: String, _ permit: Permit) throws -> Data {
+    /// All of a file, whatever folder it's in, for something that asked Shrug itself.
+    func contents(_ file: String, _ permit: Permit) throws -> Data {
         let changed = ShrugError("\(name(file)) changed while it was being read. Try again.")
         guard let store, let entry = store.entry(file) else { throw changed }
         let isElsewhere = !store.hasLocalCopy(file, entry)

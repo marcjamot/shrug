@@ -366,6 +366,9 @@ final class DiskTests: ShrugTestCase {
 }
 
 /// The real disk: an encrypted image made, attached and ejected by macOS, in a throwaway folder.
+///
+/// Takes seconds because macOS makes, attaches and resizes real encrypted disks: nothing else shows
+/// that one can be made, and that nothing in it is readable without its password.
 final class SparseDiskTests: XCTestCase {
     func testARealDiskIsMadeAttachedAndEjected() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("shrug-disk-\(UUID().uuidString)")

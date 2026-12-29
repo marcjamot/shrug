@@ -164,7 +164,12 @@ struct StoreCheck {
                 report.leftovers.append(url)
                 continue
             }
-            expectedFiles.insert(st.st_ino)
+            // Two files in one, as a crash in a move onto another file leaves them: each gets its own again.
+            if !expectedFiles.insert(st.st_ino).inserted {
+                let copy = url.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
+                if (try? FileManager.default.copyItem(at: url, to: copy)) != nil, rename(copy.path, url.path) == 0,
+                   stat(url.path, &st) == 0 { expectedFiles.insert(st.st_ino) }
+            }
             entries[path]?.size = EncFormat.plainSize(encryptedSize: Int64(st.st_size) - base)
         }
         for path in missing {
