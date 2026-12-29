@@ -7,50 +7,6 @@ import ShrugNFS
 /// Groups: the folders at the top of ~/Shrug. `default` opens with Shrug; every other group
 /// has a key of its own and opens when it's used, with a fingerprint.
 final class GroupTests: ShrugTestCase {
-    let config = "prod/synced/kube/config"
-
-    /// A set-up Mac with Touch ID, the group prod (unlocked) and a file in it.
-    func macWithProd(_ name: String = "a", touch: FakeTouchID? = FakeTouchID(), screen: ScreenWatch = ScreenWatch { nil },
-                     network: NetworkWatch = NetworkWatch { nil }) throws -> (Mac, FakeTouchID) {
-        let a = mac(name, touchID: touch, screen: screen, network: network)
-        _ = try a.engine.setup(storage, nil, password: password, deviceName: name, create: try !hasVault())
-        _ = try a.engine.createGroup("prod", password: password)
-        try a.mkdirs("prod/synced/kube")
-        try a.write(config, Data("prod cluster".utf8))
-        a.sync()
-        return (a, touch ?? FakeTouchID())
-    }
-
-    /// A second Mac that joins the vault, with Touch ID.
-    func joining(_ name: String = "b") throws -> (Mac, FakeTouchID) {
-        let touch = FakeTouchID()
-        let b = mac(name, touchID: touch)
-        _ = try b.engine.setup(storage, nil, password: password, deviceName: name, create: false)
-        return (b, touch)
-    }
-
-    /// A Mac that sets the vault up before `macWithProd` joins it as "a": it knows no group yet.
-    func joiningLater() throws -> (Mac, FakeTouchID) {
-        let touch = FakeTouchID()
-        let b = mac("b", touchID: touch)
-        _ = try b.engine.setup(storage, nil, password: password, deviceName: "b", create: true)
-        b.sync()
-        return (b, touch)
-    }
-
-    func hasVault() throws -> Bool {
-        FileManager.default.fileExists(atPath: bucket.appendingPathComponent(VaultKeys.keyringKey).path)
-    }
-
-    func groups(_ m: Mac) -> [GroupInfo] { m.engine.status().groups ?? [] }
-
-    func isRefused<T>(_ result: Result<T, NFSStat>) -> Bool {
-        if case .failure(.acces) = result { return true }
-        return false
-    }
-
-    func home(_ m: Mac) -> String { m.paths.contract(m.paths.mount) }
-
     // MARK: - Making and listing
 
     func testAGroupIsAFolderOfItsOwnBesideDefault() throws {
@@ -172,9 +128,10 @@ final class GroupTests: ShrugTestCase {
         XCTAssertEqual(try a.text("synced/plain"), "in default")
         XCTAssertEqual(touch.prompts, [], "none of that asks")
 
+        a.engine.prompter = FakePrompter(.group)
         touch.answering { throw TouchIDError.cancelled }
         XCTAssertTrue(isRefused(a.fs.read(id, offset: 0, count: 100, a.ctx)))
-        XCTAssertEqual(touch.prompts, ["unlock prod because a program is reading \(home(a))/prod/synced/kube/config"])
+        XCTAssertEqual(touch.prompts, ["unlock prod because a program wants to read \(home(a))/prod/synced/kube/config"])
         XCTAssertTrue(a.engine.isUnlocked, "Shrug itself stays as it was")
         XCTAssertEqual(try a.text("synced/plain"), "in default")
 
@@ -221,17 +178,23 @@ final class GroupTests: ShrugTestCase {
         let (a, touch) = try macWithProd()
         _ = try a.engine.lockGroup("prod")
         try a.write("prod/synced/kube/new", Data("made after a fingerprint".utf8))
-        XCTAssertEqual(touch.prompts, ["unlock prod because a program is saving in \(home(a))/prod/synced/kube"])
+        XCTAssertEqual(touch.prompts, ["unlock prod because a program wants to save in \(home(a))/prod/synced/kube"])
         XCTAssertEqual(try a.text("prod/synced/kube/new"), "made after a fingerprint")
     }
 
-    func testOneFingerprintUnlocksShrugAndTheGroupTogether() throws {
+    /// Looking a file up only unlocks Shrug: which file it is, and whether there is one, shows after that.
+    func testAProgramThatFindsShrugLockedIsAskedForAgainWhenItNeedsAGroup() throws {
         let (a, touch) = try macWithProd()
         a.engine.lockNow("test")
         XCTAssertEqual(touch.enrolledCopies, 1, "the group has a Touch ID copy of its own")
-        XCTAssertEqual(try a.text(config), "prod cluster")
-        XCTAssertEqual(touch.prompts, ["unlock prod because a program is opening \(home(a))/prod/synced/kube"])
+        let id = try a.lookup(config)
+        XCTAssertEqual(touch.prompts, ["unlock Shrug because a program wants to open \(home(a))/prod/synced/kube"])
         XCTAssertTrue(a.engine.isUnlocked)
+        XCTAssertEqual(groups(a), [GroupInfo(name: "prod", unlocked: false)])
+
+        a.engine.prompter = FakePrompter(.group)
+        XCTAssertNoThrow(try a.fs.read(id, offset: 0, count: 100, a.ctx).get())
+        XCTAssertEqual(touch.prompts.last, "unlock prod because a program wants to read \(home(a))/\(config)")
         XCTAssertEqual(groups(a), [GroupInfo(name: "prod", unlocked: true)])
     }
 
@@ -323,23 +286,20 @@ final class GroupTests: ShrugTestCase {
         XCTAssertThrowsError(try a.engine.unlockGroup("prod", password: nil)) {
             XCTAssertEqual(($0 as? PasswordNeeded)?.group, "prod")
         }
-        let r = a.engine.handle(IPCRequest("unlock", ["group": "prod"]))
+        let r = try a.engine.answer(IPCRequest("unlock", ["group": "prod"]))
         XCTAssertEqual(r.code, "password-needed")
         XCTAssertEqual(r.list, ["prod"], "the command line unlocks that group with the password it asks for")
         XCTAssertThrowsError(try a.engine.unlockGroup("prod", password: "not the password"))
         XCTAssertEqual(groups(a), [GroupInfo(name: "prod", unlocked: false)])
 
-        // A program opening a file: the menu bar app asks for the password, for that group.
+        // A program changing a file: the menu bar app asks for the password, for that group.
         var asked: [String] = []
-        a.engine.askPassword = { [password] why, group, done in
+        a.engine.askPassword = { [password] why, group, _, answer in
             asked.append("\(group ?? "-"): \(why)")
-            DispatchQueue.global().async {
-                try? a.engine.unlockGroup(group ?? "", password: password)
-                done()
-            }
+            DispatchQueue.global().async { try? answer(password) }
         }
-        XCTAssertEqual(try a.text(config), "prod cluster")
-        XCTAssertEqual(asked, ["prod: a program is reading \(home(a))/prod/synced/kube/config"])
+        try a.write(config, Data("edited".utf8))
+        XCTAssertEqual(asked, ["prod: a program wants to change \(home(a))/prod/synced/kube/config"])
 
         _ = try a.engine.lockGroup("prod")
         try a.engine.unlockGroup("prod", password: password)
@@ -383,8 +343,9 @@ final class GroupTests: ShrugTestCase {
         try again.engine.unlock(password: password)
         XCTAssertEqual(groups(again), [GroupInfo(name: "prod", unlocked: false)], "the password unlocked Shrug, not the group")
         XCTAssertEqual(touch.enrolledCopies, 1)
+        again.engine.prompter = FakePrompter(.group)
         XCTAssertEqual(try again.text(config), "prod cluster")
-        XCTAssertEqual(touch.prompts, ["unlock prod because a program is reading \(home(again))/prod/synced/kube/config"])
+        XCTAssertEqual(touch.prompts, ["unlock prod because a program wants to read \(home(again))/prod/synced/kube/config"])
     }
 
     // MARK: - Moving between groups
@@ -473,8 +434,9 @@ final class GroupTests: ShrugTestCase {
         XCTAssertEqual(try b.text(config), "prod cluster", "and its contents were already here")
         XCTAssertEqual(touch.enrolledCopies, 1)
         _ = try b.engine.lockGroup("prod")
+        b.engine.prompter = FakePrompter(.group)
         XCTAssertEqual(try b.text(config), "prod cluster")
-        XCTAssertEqual(touch.prompts, ["unlock prod because a program is reading \(home(b))/prod/synced/kube/config"])
+        XCTAssertEqual(touch.prompts, ["unlock prod because a program wants to read \(home(b))/prod/synced/kube/config"])
     }
 
     func testUnlockingShrugWithThePasswordReadiesEveryGroupForAFingerprint() throws {
@@ -558,6 +520,7 @@ final class GroupTests: ShrugTestCase {
         XCTAssertEqual(try b.names("prod/synced"), ["kube"])
         XCTAssertEqual(try b.names("prod/synced/kube"), ["config", "new"])
         XCTAssertEqual(try b.fs.getattr(try b.lookup(config)).get().size, 17)
+        b.engine.prompter = FakePrompter(.group)
         XCTAssertEqual(try b.text(config), "version 2, longer")
         XCTAssertEqual(try b.text("prod/synced/kube/new"), "made on a")
         XCTAssertEqual(touch.prompts.count, 1)
@@ -729,34 +692,34 @@ final class GroupTests: ShrugTestCase {
 
     func testTheCommandLinesGroupCommands() throws {
         let (a, touch) = try macWithProd()
-        func run(_ cmd: String, _ args: [String: String] = [:]) -> IPCResponse { a.engine.handle(IPCRequest(cmd, args)) }
+        func run(_ cmd: String, _ args: [String: String] = [:]) throws -> IPCResponse { try a.engine.answer(IPCRequest(cmd, args)) }
 
-        XCTAssertEqual(run("group", ["do": "list"]).message, """
+        XCTAssertEqual(try run("group", ["do": "list"]).message, """
         default  unlocked (opens with Shrug)
         prod     unlocked
         """)
-        XCTAssertEqual(run("lock", ["group": "prod"]).message, "Locked prod")
-        XCTAssertEqual(run("group").message, """
+        XCTAssertEqual(try run("lock", ["group": "prod"]).message, "Locked prod")
+        XCTAssertEqual(try run("group").message, """
         default  unlocked (opens with Shrug)
         prod     locked
         """)
-        XCTAssertFalse(run("lock", ["group": "default"]).ok, "default locks with Shrug, not alone")
+        XCTAssertFalse(try run("lock", ["group": "default"]).ok, "default locks with Shrug, not alone")
         XCTAssertTrue(a.engine.isUnlocked)
-        XCTAssertEqual(run("unlock", ["group": "prod"]).message, "Unlocked prod")
-        XCTAssertEqual(touch.prompts, ["unlock prod"])
-        XCTAssertEqual(run("unlock", ["group": "default"]).message, "Unlocked", "default is Shrug itself")
+        XCTAssertEqual(try run("unlock", ["group": "prod"]).message, "Unlocked prod")
+        XCTAssertEqual(touch.prompts.count, 1)
+        XCTAssertEqual(try run("unlock", ["group": "default"]).message, "Unlocked", "default is Shrug itself")
 
-        let needs = run("group", ["do": "create", "name": "staging"])
+        let needs = try run("group", ["do": "create", "name": "staging"])
         XCTAssertEqual(needs.code, "password-needed")
-        let made = run("group", ["do": "create", "name": "staging", "password": password])
+        let made = try run("group", ["do": "create", "name": "staging", "password": password])
         XCTAssertTrue(made.ok, made.message)
-        XCTAssertEqual(run("status").status?.groups, [GroupInfo(name: "prod", unlocked: true), GroupInfo(name: "staging", unlocked: true)])
-        XCTAssertEqual(run("group", ["do": "delete", "name": "staging"]).message, "Deleted the group 'staging'.")
-        XCTAssertFalse(run("group", ["do": "delete", "name": "prod"]).ok)
+        XCTAssertEqual(try run("status").status?.groups, [GroupInfo(name: "prod", unlocked: true), GroupInfo(name: "staging", unlocked: true)])
+        XCTAssertEqual(try run("group", ["do": "delete", "name": "staging"]).message, "Deleted the group 'staging'.")
+        XCTAssertFalse(try run("group", ["do": "delete", "name": "prod"]).ok)
 
         a.engine.lockNow("test")
-        XCTAssertNil(run("status").status?.groups)
-        XCTAssertEqual(run("lock", ["group": "prod"]).message, "Shrug is locked, and every group with it")
+        XCTAssertNil(try run("status").status?.groups)
+        XCTAssertEqual(try run("lock", ["group": "prod"]).message, "Shrug is locked, and every group with it")
     }
 
     // MARK: - A lost index

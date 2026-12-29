@@ -1,3 +1,4 @@
+import LocalAuthentication
 import XCTest
 @testable import ShrugCore
 @testable import ShrugDaemon
@@ -23,8 +24,8 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Keeps each prompt open until `gate` is signalled.
-    func holding(_ gate: DispatchSemaphore) {
+    /// Keeps each prompt open until `gate` is signalled, or nobody needs it any more.
+    func holding(_ gate: DispatchSemaphore?) {
         lock.lock()
         hold = gate
         lock.unlock()
@@ -67,13 +68,16 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         lock.unlock()
     }
 
-    func unlock(reason: String, timeout: TimeInterval) throws -> Data {
+    func unlock(reason: String, timeout: TimeInterval, isOver: () -> Bool) throws -> Data {
         // A group's copy is the same sensor: the test's answer is given there, and its prompt counted there.
-        if let main { return try main.prompt(reason, for: self) }
-        return try prompt(reason, for: self)
+        try (main ?? self).prompt(reason, for: self, isOver)
     }
 
-    private func prompt(_ reason: String, for copy: FakeTouchID) throws -> Data {
+    func unlock(authenticated context: LAContext) throws -> Data {
+        try (main ?? self).prompt("(in the window)", for: self, { false })
+    }
+
+    private func prompt(_ reason: String, for copy: FakeTouchID, _ isOver: () -> Bool) throws -> Data {
         lock.lock()
         reasons.append(reason)
         let (answer, hold) = (self.answer, self.hold)
@@ -81,7 +85,10 @@ final class FakeTouchID: TouchIDKeyStore, @unchecked Sendable {
         copy.lock.lock()
         let secret = copy.secret
         copy.lock.unlock()
-        _ = hold?.wait(timeout: .now() + 5)
+        let giveUp = Date().addingTimeInterval(5)
+        while let hold, hold.wait(timeout: .now() + 0.01) != .success, Date() < giveUp {
+            if isOver() { throw TouchIDError.cancelled }
+        }
         try answer()
         guard let secret else { throw TouchIDError.invalidated }
         var plain = Data(count: secret.count)
@@ -141,8 +148,8 @@ final class TouchIDTests: ShrugTestCase {
         let (a, touch) = try lockedMac()
         touch.answering { throw TouchIDError.usePassword("you chose the Shrug password") }
         XCTAssertThrowsError(try a.engine.unlock(password: nil)) { XCTAssertTrue(self.isPasswordNeeded($0)) }
-        XCTAssertThrowsError(try a.engine.requireUnlocked("unlock to add a link")) { XCTAssertTrue(self.isPasswordNeeded($0)) }
-        XCTAssertEqual(a.engine.handle(IPCRequest("remove", ["path": "/x"])).code, "password-needed",
+        XCTAssertThrowsError(try a.engine.requireUnlocked("unlock Shrug to add a link", for: nil)) { XCTAssertTrue(self.isPasswordNeeded($0)) }
+        XCTAssertEqual(try a.engine.answer(IPCRequest("remove", ["path": "/x"])).code, "password-needed",
                        "any command tells the command line to ask for the Shrug password")
         XCTAssertTrue(touch.isEnrolled, "the copy still works next time")
         try a.engine.unlock(password: password)
@@ -204,22 +211,19 @@ final class TouchIDTests: ShrugTestCase {
         let (a, touch) = try lockedMac()
         touch.answering { throw TouchIDError.usePassword("no fingerprint in reach") }
         var asked: [String] = []
-        a.engine.askPassword = { [password] why, _, done in
+        a.engine.askPassword = { [password] why, _, _, answer in
             asked.append(why)
-            DispatchQueue.global().async {
-                try? a.engine.unlock(password: password) // as the menu bar app does with your answer
-                done()
-            }
+            DispatchQueue.global().async { try? answer(password) }
         }
         guard case .success = a.fs.lookup(3, "key") else { return XCTFail("unlocked while the program waited") }
-        XCTAssertEqual(asked, ["a program is opening \(a.paths.contract(a.paths.mount))/default/synced/key"])
+        XCTAssertEqual(asked, ["a program wants to open \(a.paths.contract(a.paths.mount))/default/synced/key"])
         XCTAssertEqual(touch.prompts.count, 1, "Touch ID was tried first")
     }
 
     func testCancellingThePasswordDialogStaysLocked() throws {
         let (a, touch) = try lockedMac()
         touch.remove() // no Touch ID copy at all: straight to the password
-        a.engine.askPassword = { _, _, done in done() }
+        a.engine.askPassword = { _, _, _, answer in try? answer(nil) }
         guard case .failure(.acces) = a.fs.lookup(3, "key") else { return XCTFail("refused") }
         XCTAssertFalse(a.engine.isUnlocked)
         XCTAssertEqual(touch.prompts, [])

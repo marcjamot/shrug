@@ -22,12 +22,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         engine.onChange = { [weak self] in self?.refreshIcon() }
         // A program needs ~/Shrug and Touch ID can't unlock: ask for the Shrug password.
-        engine.askPassword = { [weak self] why, group, done in
-            DispatchQueue.main.async {
-                guard let self else { return done() }
-                self.askPassword(why: why, group: group, done: done)
-            }
+        engine.askPassword = { [weak self] why, group, isOver, answer in
+            DispatchQueue.main.async { self?.askPassword(why: why, group: group, isOver: isOver, answer: answer) }
         }
+        engine.prompter = PromptWindow()
         refreshIcon()
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshIcon() }
     }
@@ -89,6 +87,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let chosen = action(title, selector(what))
                 switch what {
                 case .unlockGroup(let name), .lockGroup(let name): chosen.representedObject = name
+                case .revoke(let id): chosen.representedObject = id
                 default: break
                 }
                 menu.addItem(chosen)
@@ -127,22 +126,25 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .openDisk: #selector(openDisk)
         case .unlockGroup: #selector(unlockGroup(_:))
         case .lockGroup: #selector(lockGroup(_:))
+        case .revoke: #selector(endAccess(_:))
         }
     }
 
     // MARK: - Actions
 
-    /// Runs `work` off the main thread, shows its error if it fails, then calls `then`.
-    func background(_ work: @escaping () throws -> Void, then: (() -> Void)? = nil) {
-        DispatchQueue.global(qos: .userInitiated).async {
+    /// Runs `work` off the main thread, and shows its error if it fails. On a thread of its own: programs
+    /// that wait for ~/Shrug can take every thread macOS shares out, and locking can't wait for them.
+    func background(_ work: @escaping () throws -> Void) {
+        let thread = Thread {
             do {
                 try work()
             } catch {
                 DispatchQueue.main.async { self.alert("\(error)") }
             }
-            then?()
             DispatchQueue.main.async { self.refreshIcon() }
         }
+        thread.qualityOfService = .userInitiated
+        thread.start()
     }
 
     @objc func unlockTouchID() { unlock(forcePassword: false) }
@@ -180,11 +182,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         background { _ = try self.engine.lockGroup(name) }
     }
 
-    /// The Shrug password dialog. `why` says what a program was doing when it asked; `group` is
-    /// the group to unlock, when it isn't only Shrug; `done` runs once the dialog is closed
-    /// (after unlocking, if a password was given).
-    func askPassword(why: String? = nil, group: String? = nil, done: (() -> Void)? = nil) {
-        guard !askingPassword else { done?(); return }
+    /// A file chosen in the menu while it's open by itself: it locks again.
+    @objc func endAccess(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? Int else { return }
+        background { self.engine.endAccess(id) }
+    }
+
+    /// The Shrug password dialog. `group` is the group to unlock, when it isn't only Shrug. For a
+    /// program: `why` says what it wants, `isOver` closes the dialog, and `answer` takes the password
+    /// and unlocks (see `Engine.askPassword`).
+    func askPassword(why: String? = nil, group: String? = nil, isOver: (() -> Bool)? = nil,
+                     answer: ((String?) throws -> Void)? = nil) {
+        guard !askingPassword else { return background { try answer?(nil) } }
         askingPassword = true
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -197,17 +206,30 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "Unlock")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
+        let watch = Timer(timeInterval: 0.2, repeats: true) { _ in
+            guard isOver?() == true, NSApp.modalWindow === alert.window else { return }
+            NSApp.stopModal(withCode: .abort)
+            // The dialog only looks at that when an event comes.
+            if let nudge = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                              windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                NSApp.postEvent(nudge, atStart: true)
+            }
+        }
+        RunLoop.main.add(watch, forMode: .common)
         let answered = alert.runModal() == .alertFirstButtonReturn
+        watch.invalidate()
+        alert.window.orderOut(nil)
         askingPassword = false
-        guard answered else { done?(); return }
-        let password = field.stringValue
-        background({
+        let password = answered ? field.stringValue : nil
+        background {
+            if let answer { return try answer(password) }
+            guard let password else { return }
             if let group {
                 try self.engine.unlockGroup(group, password: password)
             } else {
                 try self.engine.unlock(password: password)
             }
-        }, then: done)
+        }
     }
 
     @objc func lockNow() {

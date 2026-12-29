@@ -797,13 +797,26 @@ final class Store {
         return l
     }
 
+    /// A file's entry, and where its local content is: the file that holds it, how many bytes in
+    /// it starts, and whether this Mac's key seals it (see `isLocalOnly`).
+    func content(_ path: String) throws -> (entry: Entry, place: (url: URL, base: Int64, isLocalOnly: Bool)) {
+        guard let e = entry(path), e.kind == .file else { throw ShrugError("Not a file") }
+        let local = isLocalOnly(path, e)
+        return (e, (backingURL(path, e), local ? 0 : ObjectFormat.contentOffset, local))
+    }
+
     /// Opens a file's local content. For remote/ files that aren't on this Mac, the caller
     /// fetches them first.
     func open(_ path: String, writable: Bool) throws -> EncryptedFile {
-        guard let e = entry(path), e.kind == .file else { throw ShrugError("Not a file") }
-        let local = isLocalOnly(path, e)
-        return try EncryptedFile(url: backingURL(path, e), master: contentKey(path, local: local), writable: writable,
-                                 base: local ? 0 : ObjectFormat.contentOffset)
+        let (_, place) = try content(path)
+        return try EncryptedFile(url: place.url, master: contentKey(path, local: place.isLocalOnly), writable: writable,
+                                 base: place.base)
+    }
+
+    /// The same with the file's own key, to read only: its group may be locked.
+    func open(_ path: String, key: FileKey) throws -> EncryptedFile {
+        let (_, place) = try content(path)
+        return try EncryptedFile(url: place.url, key: key, base: place.base)
     }
 
     /// A new, empty file (replacing a delete marker if there is one).

@@ -11,8 +11,8 @@ import ShrugNFS
 /// asks Touch ID to unlock. Nothing decrypted is ever written to disk.
 ///
 /// While Shrug is unlocked and a group is locked, the group's folders list their files, with
-/// sizes and times, and that is all: reading a file, or changing anything in the group, asks
-/// to unlock the group first.
+/// sizes and times, and that is all. Reading a file asks how much to open: that file, to read, or
+/// the group (see Asking). Changing anything in the group asks to unlock the group.
 ///
 /// Paths here are as the store keeps them (see GroupPath): the default group's start with one
 /// of the three folders, and "default" itself stands for that group's own folder.
@@ -179,7 +179,7 @@ final class VaultFS: NFSFileSystem {
         }
         guard let store = engine.store else { return .failure(.stale) }
         if let e = store.entry(path), e.kind == .file {
-            let t = nfsTime(e.mtime, epoch: engine.epoch)
+            let t = nfsTime(e.mtime, epoch: engine.epoch(of: path))
             return .success(NFSAttr(type: .regular, mode: UInt32(e.mode & 0o700), nlink: 1, uid: uid, gid: gid,
                                     size: UInt64(e.size), used: UInt64(e.size), fileid: id, atime: t, mtime: t, ctime: t))
         }
@@ -195,22 +195,20 @@ final class VaultFS: NFSFileSystem {
     /// `path` as it shows in ~/Shrug, for prompts.
     private func shown(_ path: String) -> String { shownMount + "/" + GroupPath.shown(path) }
 
-    /// The store, unlocking first (with a Touch ID prompt) if needed. `doing` finishes
-    /// "a program is …", like "opening". For a path in a group that a fingerprint can unlock,
-    /// that one prompt unlocks Shrug and the group together.
-    private func openStore(_ doing: String, _ path: String) -> Store? {
+    /// The store, unlocking first (with a Touch ID prompt) if needed. `action` finishes
+    /// "a program wants to …", like "open". Opens the default group only: whether the path is a file
+    /// of a locked group, and which, shows once Shrug is unlocked.
+    private func openStore(_ action: String, _ path: String) -> Store? {
         if let s = engine.store { return s }
-        let group = GroupPath.group(of: path).flatMap { engine.groupTouch($0)?.isEnrolled == true ? $0 : nil }
-        guard engine.unlockForAccess(doing, shown(path), group: group) else { return nil }
+        guard engine.asking.unlockShrug(action, shown(path)) else { return nil }
         return engine.store
     }
 
-    /// Whether `path`'s content may be read, or anything about it changed: at once in the
-    /// default group and in a group that is unlocked; in a locked group, after asking to
-    /// unlock it.
-    private func unlocked(_ store: Store, _ doing: String, _ path: String) -> Bool {
+    /// Whether anything about `path` may change: at once in the default group and in a group
+    /// that is unlocked; in a locked group, after asking to unlock it.
+    private func unlocked(_ store: Store, _ action: String, _ path: String) -> Bool {
         guard let group = GroupPath.group(of: path), !store.isOpen(group) else { return true }
-        return engine.unlockForAccess(doing, shown(path), group: group)
+        return engine.asking.change(action, shown(path), group: group)
     }
 
     func lookup(_ dir: UInt64, _ name: String) -> Result<UInt64, NFSStat> {
@@ -223,7 +221,7 @@ final class VaultFS: NFSFileSystem {
             return .success(id(for: child))
         }
         if engine.store == nil && VaultFS.quiet(name) { return .failure(.noent) }
-        guard let store = openStore("opening", child) else { return .failure(.acces) }
+        guard let store = openStore("open", child) else { return .failure(.acces) }
         return store.exists(child) ? .success(id(for: child)) : .failure(.noent)
     }
 
@@ -233,10 +231,10 @@ final class VaultFS: NFSFileSystem {
         guard GroupPath.isValidName(name) else { return .failure(.noent) }
         if let store = engine.store { return store.hasGroup(name) ? .success(id(for: name)) : .failure(.noent) }
         // Locked. A group with a Touch ID copy on this Mac is known by that, without a prompt:
-        // the prompt comes for what is inside it, and unlocks Shrug and the group together.
+        // the prompt comes for what is inside it.
         if engine.groupTouch(name)?.isEnrolled == true { return .success(id(for: name)) }
         // Any other name: only unlocking can tell whether it is a group.
-        guard let store = openStore("opening", name) else { return .failure(.acces) }
+        guard let store = openStore("open", name) else { return .failure(.acces) }
         return store.hasGroup(name) ? .success(id(for: name)) : .failure(.noent)
     }
 
@@ -273,29 +271,54 @@ final class VaultFS: NFSFileSystem {
     func read(_ id: UInt64, offset: UInt64, count: UInt32, _ ctx: NFSContext) -> Result<(Data, Bool), NFSStat> {
         if path(id) == VaultFS.neverIndex { return .success((Data(), true)) }
         let target: (Store, String, Entry)
-        switch file(id, "reading") {
+        switch file(id, "read") {
         case .failure(let e): return .failure(e)
         case .success(let t): target = t
         }
         let (store, path, e) = target
-        if !store.isOpen(GroupPath.group(of: path)) {
-            // In a locked group. Previews and indexing never ask to unlock it: browsing its
-            // folders would raise a prompt for every file passed.
-            if engine.isPreviewer(reading: path) { return .failure(.acces) }
-            guard unlocked(store, "reading", path) else { return .failure(.acces) }
+        guard let permit = self.permit(store, path) ?? engine.asking.read(path) else { return .failure(.acces) }
+        // Previews and indexing would quietly download everything you browse past.
+        if Store.fileClass(path) == .remote, !e.cached,
+           engine.isPreviewer(reading: path, ifUnsure: !store.isOpen(GroupPath.group(of: path))) {
+            return .failure(.acces)
         }
-        if Store.fileClass(path) == .remote && !e.cached {
-            // Previews and indexing would quietly download everything you browse past.
-            if engine.isPreviewer(reading: path) { return .failure(.acces) }
-            return engine.replicator.readRemote(path, offset: Int64(offset), count: Int(count))
+        let result = content(store, path, e, offset: offset, count: count, permit)
+        // It locked meanwhile, and the lock wins. What this read kept of a remote/ file may have
+        // come after the lock dropped the rest.
+        guard engine.store === store, self.permit(store, path) != nil else {
+            engine.replicator.forget()
+            return .failure(.acces)
         }
-        let l = store.fileLock(path)
-        l.lock()
-        defer { l.unlock() }
+        return result
+    }
+
+    /// How a file may be read now, without asking. Nil: its group is locked, and so is the file.
+    private func permit(_ store: Store, _ path: String) -> Permit? {
+        store.isOpen(GroupPath.group(of: path)) ? .group : engine.access.key(path, for: nil, use: .read)
+    }
+
+    /// Part of a file's content, read the way `permit` says.
+    func content(_ store: Store, _ path: String, _ e: Entry, offset: UInt64, count: UInt32,
+                 _ permit: Permit) -> Result<(Data, Bool), NFSStat> {
         do {
-            let f = try store.open(path, writable: false)
+            var only: FileKey?
+            if case .file(let key) = permit {
+                guard key != nil || e.size == 0 else { throw StaleFileKey() } // no longer empty
+                guard let key else { return .success((Data(), true)) }
+                only = key
+            }
+            if Store.fileClass(path) == .remote && !e.cached {
+                return try engine.replicator.readRemote(path, offset: Int64(offset), count: Int(count), only: only)
+            }
+            let l = store.fileLock(path)
+            l.lock()
+            defer { l.unlock() }
+            let f = try only.map { try store.open(path, key: $0) } ?? store.open(path, writable: false)
             let data = try f.read(offset: Int64(offset), count: Int(count))
             return .success((data, Int64(offset) + Int64(data.count) >= f.size))
+        } catch is StaleFileKey {
+            engine.access.changed(path)
+            return .failure(.acces)
         } catch is GroupLocked {
             return .failure(.acces) // its group locked meanwhile
         } catch {
@@ -311,9 +334,15 @@ final class VaultFS: NFSFileSystem {
         return UInt64(s.f_bavail) * UInt64(s.f_bsize) >= bytes + reserve
     }
 
-    /// A remote/ file must be on this Mac before it can change.
+    private func needsFetch(_ store: Store, _ path: String) -> Bool {
+        guard Store.fileClass(path) == .remote, let e = store.entry(path) else { return false }
+        return e.kind == .file && !e.cached
+    }
+
+    /// A remote/ file must be on this Mac before it can change. Its content can go away again
+    /// until the caller holds the file's lock (see `lockLocal`).
     private func ensureLocal(_ store: Store, _ path: String) -> NFSStat? {
-        guard Store.fileClass(path) == .remote, let e = store.entry(path), e.kind == .file, !e.cached else { return nil }
+        guard needsFetch(store, path) else { return nil }
         do {
             try engine.replicator.fetchWhole(path)
             return nil
@@ -323,17 +352,34 @@ final class VaultFS: NFSFileSystem {
         }
     }
 
+    /// Takes the file's lock with its content on this Mac, for the caller to change and unlock.
+    /// Until the lock is held, an upload that finishes or another Mac's newer version takes a
+    /// remote/ file's content away: then it's fetched again, a few times at most.
+    private func lockLocal(_ store: Store, _ path: String) -> Result<NSLock, NFSStat> {
+        let l = store.fileLock(path)
+        for _ in 0..<5 {
+            if let failure = ensureLocal(store, path) { return .failure(failure) }
+            l.lock()
+            if !needsFetch(store, path) { return .success(l) }
+            l.unlock()
+        }
+        engine.log("fetch failed: the file kept changing")
+        return .failure(.io)
+    }
+
     func write(_ id: UInt64, offset: UInt64, data: Data, _ ctx: NFSContext) -> Result<Void, NFSStat> {
         let target: (Store, String, Entry)
-        switch file(id, "changing") {
+        switch file(id, "change") {
         case .failure(let e): return .failure(e)
         case .success(let t): target = t
         }
         let (store, path, _) = target
-        guard unlocked(store, "changing", path) else { return .failure(.acces) }
-        if let failure = ensureLocal(store, path) { return .failure(failure) }
-        let l = store.fileLock(path)
-        l.lock()
+        guard unlocked(store, "change", path) else { return .failure(.acces) }
+        let l: NSLock
+        switch lockLocal(store, path) {
+        case .failure(let e): return .failure(e)
+        case .success(let held): l = held
+        }
         defer { l.unlock() }
         do {
             let f = try store.open(path, writable: true)
@@ -375,9 +421,9 @@ final class VaultFS: NFSFileSystem {
     private func folder(_ dir: UInt64) -> Result<(Store, String), NFSStat> {
         guard let dirPath = path(dir) else { return .failure(.stale) }
         if dirPath.isEmpty || dirPath == VaultFS.neverIndex || VaultFS.isGroupFolder(dirPath) { return .failure(.acces) }
-        guard let store = openStore("saving in", dirPath) else { return .failure(.acces) }
+        guard let store = openStore("save in", dirPath) else { return .failure(.acces) }
         guard store.isDirectory(dirPath) else { return .failure(.notdir) }
-        guard unlocked(store, "saving in", dirPath) else { return .failure(.acces) }
+        guard unlocked(store, "save in", dirPath) else { return .failure(.acces) }
         return .success((store, dirPath))
     }
 
@@ -491,14 +537,16 @@ final class VaultFS: NFSFileSystem {
         if VaultFS.isFixed(path) {
             return attrs.size == nil && attrs.mode == nil ? .success(()) : .failure(.acces)
         }
-        guard let store = openStore("changing", path) else { return .failure(.acces) }
+        guard let store = openStore("change", path) else { return .failure(.acces) }
         guard store.exists(path) else { return .failure(.stale) }
-        guard unlocked(store, "changing", path) else { return .failure(.acces) }
+        guard unlocked(store, "change", path) else { return .failure(.acces) }
         if let size = attrs.size {
             guard store.entry(path)?.kind == .file else { return .failure(.isdir) }
-            if let failure = ensureLocal(store, path) { return .failure(failure) }
-            let l = store.fileLock(path)
-            l.lock()
+            let l: NSLock
+            switch lockLocal(store, path) {
+            case .failure(let e): return .failure(e)
+            case .success(let held): l = held
+            }
             defer { l.unlock() }
             do {
                 let f = try store.open(path, writable: true)

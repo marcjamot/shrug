@@ -142,9 +142,9 @@ final class EncryptedFileTests: TempDirTestCase {
         let raw = try Data(contentsOf: url)
         let id = try XCTUnwrap(EncFormat.fileID(fromHeader: raw))
         let second = raw.subdata(in: (28 + EncFormat.recordSize)..<(28 + 2 * EncFormat.recordSize))
-        XCTAssertEqual(try EncFormat.openChunk(second, master: key, fileID: id, index: 1),
+        XCTAssertEqual(try EncFormat.openChunk(second, key: FileKey(master: key, fileID: id), index: 1),
                        data.subdata(in: 65536..<131072))
-        XCTAssertThrowsError(try EncFormat.openChunk(second, master: key, fileID: id, index: 2), "bound to its index")
+        XCTAssertThrowsError(try EncFormat.openChunk(second, key: FileKey(master: key, fileID: id), index: 2), "bound to its index")
     }
 
     func testReencryptingGivesAFreshFileIDAndTheSameContent() throws {

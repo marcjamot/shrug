@@ -107,11 +107,11 @@ final class ScreenLockTests: ShrugTestCase {
             return asked
         }
 
-        func askPassword(_ why: String, _ group: String?, _ done: @escaping () -> Void) {
+        func askPassword(_ why: String, _ group: String?, _ isOver: () -> Bool, _ answer: (String?) throws -> Void) {
             lock.lock()
             asked.append(why)
             lock.unlock()
-            done()
+            try? answer(nil)
         }
     }
 
@@ -146,6 +146,46 @@ final class ScreenLockTests: ShrugTestCase {
 
     func testWithAnotherUserAtTheScreenAProgramIsRefusedWithoutAsking() throws {
         try assertRefusedWithoutAsking(ScreenLockTests.otherUser)
+    }
+
+    /// A locked group on a network that keeps Shrug unlocked behind the lock screen: nobody is
+    /// asked there either, and a question that was showing goes when the screen locks.
+    func testBehindTheLockScreenNobodyIsAskedAboutALockedGroup() throws {
+        let screen = FakeScreen()
+        let (a, touch) = try macWithProd(screen: screen.watch)
+        _ = try a.engine.lockGroup("prod")
+        let window = FakePrompter { _ in nil }
+        a.engine.prompter = window
+        let program = Caller(pid: 90, version: 1, chain: [.init(pid: 90, started: 1, path: "/bin/cat")], terminal: nil, signer: .none)
+        func ask() -> String {
+            do {
+                _ = try a.engine.asking.secret(config, for: program, shownAs: "cat", use: .read)
+                return "allowed"
+            } catch { return "\(error)" }
+        }
+        let away = "The screen is locked or someone else is using this Mac, so Shrug can't ask you. Try again when you're back."
+
+        let answered = expectation(description: "refused")
+        Thread {
+            XCTAssertEqual(ask(), away)
+            answered.fulfill()
+        }.start()
+        XCTAssertTrue(eventually { window.isShowing })
+        screen.show(ScreenLockTests.locked)
+        wait(for: [answered], timeout: 10)
+        XCTAssertFalse(window.isShowing)
+
+        XCTAssertEqual(ask(), away)
+        XCTAssertTrue(isRefused(a.fs.read(try a.lookup(config), offset: 0, count: 100, a.ctx)))
+        XCTAssertEqual(window.questions.count, 1)
+        XCTAssertEqual(a.engine.status().lastEvent, "Stayed locked while you were away: cat asked for \(home(a))/\(config)",
+                       "recorded, once")
+        XCTAssertTrue(a.engine.isUnlocked)
+
+        screen.show(ScreenLockTests.open)
+        window.answering { _ in .allow(.once, .fingerprint) }
+        XCTAssertEqual(ask(), "allowed", "it doesn't count as a no")
+        XCTAssertEqual(touch.prompts.count, 1)
     }
 
     func testBackAtTheScreenTheNextAccessAsks() throws {

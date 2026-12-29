@@ -22,8 +22,8 @@ final class ArgumentsTests: XCTestCase {
             let named = Set(text.matches(of: option).map { String(text[$0.range]) })
             XCTAssertEqual(named, Set(Arguments.takes[command]?.options.keys.map { $0 } ?? []), command)
             for name in named {
-                let words = [command, name] + (Arguments.takes[command]?.options[name] == true ? ["x"] : [])
-                    + (command == "add" ? ["~/a"] : [])
+                let words = [command, name] + (Arguments.takes[command]?.options[name] == true ? ["A=x"] : [])
+                    + (command == "add" ? ["~/a"] : command == "run" ? ["--", "x"] : [])
                 XCTAssertNoThrow(try Arguments.read(words).get(), "\(command) \(name) is read")
             }
         }
@@ -64,13 +64,63 @@ final class ArgumentsTests: XCTestCase {
         accepts("unlock prod", .unlock(password: false, group: "prod"))
         accepts("unlock --password prod", .unlock(password: true, group: "prod"))
         refuses("unlock prod now", "too many words for unlock: 'now'")
+        accepts("unlock prod/synced/kube/config", .unlock(password: false, file: "prod/synced/kube/config"))
+        accepts("unlock prod/synced/x --password", .unlock(password: true, file: "prod/synced/x"))
     }
 
-    func testLockTakesAGroupOrNothing() {
+    func testLockTakesAGroupOrAFileOrNothing() {
         accepts("lock", .lock())
         accepts("lock prod", .lock(group: "prod"))
+        accepts("lock prod/synced/x", .lock(file: "prod/synced/x"))
         refuses("lock prod now", "too many words for lock: 'now'")
         refuses("lock --all", "lock has no option --all")
+    }
+
+    func testGetTakesOneFile() {
+        accepts("get prod/synced/token", .get(file: "prod/synced/token"))
+        refuses("get", "get needs a file")
+        refuses("get a/b c/d", "too many words for get: 'c/d'")
+    }
+
+    func testRunLeavesTheCommandsOwnWordsAlone() {
+        accepts("run --env A=x --env _b2=y=z -- cmd -v --env --help -- C=q",
+                .run(env: [EnvSecret(name: "A", file: "x"), EnvSecret(name: "_b2", file: "y=z")],
+                     command: ["cmd", "-v", "--env", "--help", "--", "C=q"]))
+        accepts("run --help", .help(asked: true))
+        refuses("run", "run needs at least one --env NAME=<file>")
+        refuses("run -- cmd", "run needs at least one --env NAME=<file>")
+        refuses("run --env A=x", "run needs a command after --")
+        refuses("run --env A=x --", "run needs a command after --")
+        refuses("run --env A=x cmd", "run needs a command after --")
+        refuses("run --env", "--env needs a value")
+        refuses("run --env -- cmd", "'--' isn't NAME=<file>")
+        refuses("run --env A= -- cmd", "'A=' isn't NAME=<file>")
+        refuses("run --env 2A=x -- cmd", "'2A' isn't a valid environment variable name")
+        refuses("run --env =x -- cmd", "'' isn't a valid environment variable name")
+        refuses("run --env A=x --env A=y -- cmd", "A is given twice")
+        refuses("run --evn A=x -- cmd", "run has no option --evn")
+    }
+
+    func testAVariableHoldsTextWithoutTheLastNewline() {
+        XCTAssertEqual(EnvSecret.value(of: Data("a\nb\n\n".utf8)), "a\nb\n")
+        XCTAssertEqual(EnvSecret.value(of: Data("é\r\n".utf8)), "é\r")
+        XCTAssertEqual(EnvSecret.value(of: Data()), "")
+        XCTAssertNil(EnvSecret.value(of: Data([0x61, 0, 0x62])))
+        XCTAssertNil(EnvSecret.value(of: Data([0xFF, 0x61])))
+    }
+
+    func testAFileCanBeAPathIntoTheFolder() {
+        func file(_ word: String, in folder: String = "/Users/me") -> String? {
+            Arguments.file(word, mounts: ["/Users/me/Shrug", "/Volumes/x/me/Shrug"], home: "/Users/me", folder: folder)
+        }
+        for word in ["prod/synced/x", "~/Shrug/prod/synced/x", "/Users/me/Shrug/prod/synced/x", "/Volumes/x/me/Shrug/prod/synced/x",
+                     "./Shrug/prod//synced/x", "/Users/me/./Shrug/default/../prod/synced/x"] {
+            XCTAssertEqual(file(word), "prod/synced/x", word)
+        }
+        XCTAssertEqual(file("../kube/config", in: "/Users/me/Shrug/prod/synced/ssh"), "prod/synced/kube/config")
+        for elsewhere in ["/Users/me/Shrug", "/Users/me/Shrugged/prod/x", "~/.kube/config", "./x"] {
+            XCTAssertNil(file(elsewhere), elsewhere)
+        }
     }
 
     func testGroup() {

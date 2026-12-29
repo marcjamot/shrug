@@ -132,6 +132,84 @@ final class RobustnessTests: ShrugTestCase {
         XCTAssertNil(b.engine.status().problem)
     }
 
+    // MARK: - Changing a remote/ file that isn't on this Mac
+
+    /// Two Macs that know `remote/f` as `content`, neither with it on its disk, and B's storage.
+    func remoteOnBoth(_ content: Data) throws -> (Mac, Mac, BusyStorage) {
+        let (a, b) = try twoMacs()
+        let busy = BusyStorage(FolderStorage(root: bucket))
+        b.engine.makeStorage = { _, _ in busy }
+        b.engine.lockNow("test")
+        try b.engine.unlock(password: password)
+        try a.write("remote/f", content)
+        a.sync()
+        b.sync()
+        XCTAssertEqual(b.store.entry("remote/f")?.cached, false)
+        return (a, b, busy)
+    }
+
+    func testAWriteThatLandsWhileAnotherFetchesTheFileStays() throws {
+        let (a, b, busy) = try remoteOnBoth(bytes(200_000))
+        let id = try b.lookup("remote/f")
+        busy.after(.download) { XCTAssertNotNil(try? b.fs.write(id, offset: 0, data: Data("first".utf8), b.ctx).get()) }
+        try b.fs.write(id, offset: 100_000, data: Data("second".utf8), b.ctx).get()
+
+        var both = bytes(200_000)
+        both.replaceSubrange(0..<5, with: Data("first".utf8))
+        both.replaceSubrange(100_000..<100_006, with: Data("second".utf8))
+        XCTAssertEqual(try b.read("remote/f"), both)
+        b.sync()
+        a.sync()
+        XCTAssertEqual(try a.read("remote/f"), both)
+    }
+
+    func testAnotherMacsVersionThatArrivesDuringAFetchIsNeverReplacedByTheOldOne() throws {
+        let (a, b, busy) = try remoteOnBoth(bytes(200_000, seed: 1))
+        func arrives(_ content: Data) {
+            busy.after(.download) {
+                XCTAssertNotNil(try? a.write("remote/f", content))
+                a.sync()
+                b.sync()
+            }
+        }
+        arrives(bytes(150_000, seed: 2))
+        try b.fs.write(try b.lookup("remote/f"), offset: 150_000, data: Data("end".utf8), b.ctx).get()
+        b.sync()
+        a.sync()
+        XCTAssertEqual(try a.read("remote/f"), bytes(150_000, seed: 2) + Data("end".utf8), "the edit is on top of A's version")
+
+        arrives(bytes(100_000, seed: 3))
+        XCTAssertThrowsError(try b.rename("remote/f", "synced/f"), "the content to move isn't here any more")
+        XCTAssertEqual(try b.read("remote/f"), bytes(100_000, seed: 3))
+        try b.rename("remote/f", "synced/f")
+        b.sync()
+        a.sync()
+        XCTAssertEqual(try a.read("synced/f"), bytes(100_000, seed: 3))
+    }
+
+    /// A write that finds the content here, then waits for the file while an upload ends and
+    /// takes that content away.
+    func testAWriteWaitingForAnUploadToEndFetchesTheFileAgain() throws {
+        let (a, b, _) = try remoteOnBoth(bytes(200_000))
+        try b.engine.replicator.fetchWhole("remote/f")
+        let id = try b.lookup("remote/f")
+        let uploaded = try XCTUnwrap(b.store.entry("remote/f"))
+        let l = b.store.fileLock("remote/f")
+        l.lock()
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            XCTAssertNotNil(try? b.fs.write(id, offset: 0, data: Data("edit".utf8), b.ctx).get())
+        }
+        usleep(50_000) // for the write to reach the lock; if it hasn't, it fetches the file anyway
+        b.store.uploaded("remote/f", gen: uploaded.gen, version: try XCTUnwrap(uploaded.version), sealedCopy: bucket)
+        l.unlock()
+        group.wait()
+
+        b.sync()
+        a.sync()
+        XCTAssertEqual(try a.read("remote/f"), Data("edit".utf8) + bytes(200_000).dropFirst(4))
+    }
+
     // MARK: - One file that can't sync
 
     /// Two files waiting to upload and a profile change, with the first file's copy on this Mac
@@ -243,5 +321,54 @@ final class RobustnessTests: ShrugTestCase {
         a.sync()
         b.sync()
         XCTAssertEqual(try b.text("synced/two"), "2")
+    }
+}
+
+/// The bucket, where something happens just after a request, before the answer is used.
+final class BusyStorage: ObjectStorage, @unchecked Sendable {
+    private let storage: ObjectStorage
+    private let lock = NSLock()
+    private var next: [Request: () -> Void] = [:]
+
+    enum Request { case get, download, upload }
+
+    init(_ storage: ObjectStorage) { self.storage = storage }
+
+    /// Runs `body` once, after the next request of that kind.
+    func after(_ request: Request, _ body: @escaping () -> Void) {
+        lock.lock()
+        next[request] = body
+        lock.unlock()
+    }
+
+    private func answered(_ request: Request) {
+        lock.lock()
+        let body = next.removeValue(forKey: request)
+        lock.unlock()
+        body?()
+    }
+
+    func download(_ key: String, to file: URL, version: String?) throws -> String {
+        let version = try storage.download(key, to: file, version: version)
+        answered(.download)
+        return version
+    }
+
+    func list(prefix: String) throws -> [StoredObject] { try storage.list(prefix: prefix) }
+
+    func get(_ key: String, range: ClosedRange<Int64>?, version: String?) throws -> Data {
+        let data = try storage.get(key, range: range, version: version)
+        answered(.get)
+        return data
+    }
+
+    func put(_ key: String, data: Data, replacing version: String?) throws -> String {
+        try storage.put(key, data: data, replacing: version)
+    }
+
+    func upload(_ key: String, from file: URL, replacing version: String?) throws -> String {
+        let version = try storage.upload(key, from: file, replacing: version)
+        answered(.upload)
+        return version
     }
 }

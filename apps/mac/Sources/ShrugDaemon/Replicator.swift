@@ -384,7 +384,8 @@ final class Replicator {
         }
         // In a group this Mac doesn't know (deleted, most likely): there's no folder to show it in.
         guard s.store.isInKnownGroup(h.path) else { return }
-        if let local = s.store.rawEntry(h.path) {
+        let local = s.store.rawEntry(h.path)
+        if let local {
             if local.dirty && local.editedAt >= h.editedAt {
                 s.store.update(h.path) { $0.version = obj.version } // ours is newer and will replace it
                 return
@@ -403,15 +404,15 @@ final class Replicator {
                 return
             }
         }
-        try apply(h, obj, s)
+        try apply(h, obj, s, replacing: local)
     }
 
-    private func apply(_ h: ObjectHeader, _ obj: StoredObject, _ s: Session) throws {
+    /// `previous` is the entry the object was found newer than: one changed since is kept.
+    private func apply(_ h: ObjectHeader, _ obj: StoredObject, _ s: Session, replacing previous: Entry?) throws {
         if h.kind == .file && !h.fitsSize(of: obj) {
             engine.notify("The storage's copy of \(GroupPath.shown(h.path)) is damaged or was changed outside Shrug; Shrug won't use it")
             return
         }
-        let previous = s.store.rawEntry(h.path)
         var e = Entry(h, version: obj.version)
         e.gen = (previous?.gen ?? 0) + 1
         var download: URL?
@@ -443,6 +444,7 @@ final class Replicator {
             unlink(s.store.backingURL(h.path, previous).path)
         }
         s.store.set(h.path, e)
+        engine.access.changed(h.path)
     }
 
     /// Shrug never deletes objects, so one missing from the listing was removed by something
@@ -453,6 +455,7 @@ final class Replicator {
             && objects[s.store.objectKey(p)] == nil {
             if e.kind == .file && !s.store.hasLocalCopy(p, e) {
                 s.store.drop(p)
+                engine.access.changed(p, "was removed from the storage")
                 engine.notify("\(GroupPath.shown(p)) was removed from the storage outside Shrug, and only the storage had it")
                 continue
             }
@@ -530,12 +533,16 @@ final class Replicator {
         if !s.store.uploaded(path, gen: e.gen, version: version, sealedCopy: sealed) {
             engine.log("kept the earlier local copy after an upload: \(String(cString: strerror(errno)))")
         }
+        // Its group locked during the upload and the file was opened by itself: the content now has a new file id.
+        engine.access.changed(path, "finished uploading")
     }
 
     // MARK: - remote/ files
 
-    /// Reads part of a remote/ file straight from the bucket, a few chunks at a time.
-    func readRemote(_ path: String, offset: Int64, count: Int) -> Result<(Data, Bool), NFSStat> {
+    /// Reads part of a remote/ file straight from the bucket, a few chunks at a time. With `only`,
+    /// the file's own key, its group may be locked; throws StaleFileKey if the key is for another
+    /// version. Anything else that goes wrong is in the result.
+    func readRemote(_ path: String, offset: Int64, count: Int, only: FileKey? = nil) throws -> Result<(Data, Bool), NFSStat> {
         guard let s = engine.session(), let e = s.store.entry(path), e.kind == .file else { return .failure(.stale) }
         if e.size == 0 || offset >= e.size { return .success((Data(), true)) }
         guard let version = e.version else { return .failure(.io) }
@@ -543,15 +550,19 @@ final class Replicator {
         let cs = Int64(EncFormat.chunkSize)
         let end = min(e.size, offset + Int64(count))
         do {
+            // Before the cache answers too: what's in it may be another version's.
+            if let only, try remoteFileID(s, path, e) != only.fileID { throw StaleFileKey() }
             var out = Data()
             for index in Int(offset / cs)...Int((end - 1) / cs) {
-                let chunk = try plainChunk(s, path, e, key: key, version: version, index: index)
+                let chunk = try plainChunk(s, path, e, key: key, version: version, index: index, only: only)
                 let start = Int64(index) * cs
                 let from = Int(max(offset, start) - start)
                 let to = Int(min(end, start + Int64(chunk.count)) - start)
                 if from < to { out.append(chunk.subdata(in: from..<to)) }
             }
             return .success((out, offset + Int64(out.count) >= e.size))
+        } catch let stale as StaleFileKey {
+            throw stale
         } catch {
             engine.log("streaming failed: \(error)")
             return .failure(.io)
@@ -574,7 +585,9 @@ final class Replicator {
 
     /// The file id of the version this Mac took, read from the bucket once: the sealed header
     /// must be the one this Mac knows, and the content must carry the id that header names.
-    private func remoteFileID(_ s: Session, _ path: String, _ e: Entry, key: String, version: String) throws -> Data {
+    func remoteFileID(_ s: Session, _ path: String, _ e: Entry) throws -> Data {
+        guard let version = e.version else { throw ShrugError("The file hasn't been seen in the storage yet") }
+        let key = s.store.objectKey(path)
         let id = "\(key)@\(version)"
         cacheLock.lock()
         let known = fileIDs[id]
@@ -593,11 +606,11 @@ final class Replicator {
         return fileID
     }
 
-    private func plainChunk(_ s: Session, _ path: String, _ e: Entry, key: String, version: String, index: Int) throws -> Data {
+    private func plainChunk(_ s: Session, _ path: String, _ e: Entry, key: String, version: String, index: Int,
+                            only: FileKey?) throws -> Data {
         let id = "\(key)@\(version)#\(index)"
         if let c = cached(id) { return c }
-        let fileID = try remoteFileID(s, path, e, key: key, version: version)
-        let master = try s.store.contentKey(path, local: false)
+        let fileKey = try only ?? FileKey(master: s.store.contentKey(path, local: false), fileID: remoteFileID(s, path, e))
         let cs = Int64(EncFormat.chunkSize)
         let count = Int((e.size + cs - 1) / cs)
         let last = min(count - 1, index + Replicator.readAhead - 1)
@@ -611,8 +624,7 @@ final class Replicator {
         for i in index...last {
             let length = plainLength(i) + EncFormat.overhead
             guard cursor + length <= data.endIndex else { throw ShrugError("Short read from the storage") }
-            let plain = try EncFormat.openChunk(data.subdata(in: cursor..<(cursor + length)), master: master,
-                                                fileID: fileID, index: i)
+            let plain = try EncFormat.openChunk(data.subdata(in: cursor..<(cursor + length)), key: fileKey, index: i)
             remember("\(key)@\(version)#\(i)", plain)
             cursor += length
         }
@@ -622,6 +634,9 @@ final class Replicator {
 
     /// Brings a remote/ file's content onto this Mac, so it can be changed. Only the version this
     /// Mac took, whose size was checked then. Its errors go to the log, so they never name the file.
+    ///
+    /// A download the entry has moved on from meanwhile (another fetch was first, the file changed
+    /// or went) is dropped without an error: the caller looks at the entry again.
     func fetchWhole(_ path: String) throws {
         guard let s = engine.session(), let e = s.store.entry(path), e.kind == .file else { throw ShrugError("Locked") }
         if e.cached { return }
@@ -637,6 +652,7 @@ final class Replicator {
         let l = s.store.fileLock(path)
         l.lock()
         defer { l.unlock() }
+        guard let now = s.store.entry(path), !now.cached, now.version == version, now.gen == e.gen else { return }
         guard Darwin.rename(tmp.path, s.store.backingURL(path, e).path) == 0 else { throw ShrugError("Cannot store a download") }
         s.store.update(path) { $0.cached = true }
     }

@@ -61,9 +61,27 @@ public enum EncFormat {
     }
 
     /// Opens one chunk record fetched on its own (for streaming from the bucket).
-    public static func openChunk(_ record: Data, master: SymmetricKey, fileID: Data, index: Int) throws -> Data {
-        try ShrugCrypto.open(record, key: fileKey(master: master, fileID: fileID), aad: aad(fileID: fileID, index: index))
+    public static func openChunk(_ record: Data, key: FileKey, index: Int) throws -> Data {
+        try ShrugCrypto.open(record, key: key.key, aad: aad(fileID: key.fileID, index: index))
     }
+}
+
+/// The key of one file's content as it is now. It opens nothing else: not the file's next upload,
+/// which gets a new file id, and no other file in its group.
+public struct FileKey {
+    public let fileID: Data
+    public let key: SymmetricKey
+
+    /// `master` is the key that seals the file's group.
+    public init(master: SymmetricKey, fileID: Data) {
+        self.fileID = fileID
+        key = EncFormat.fileKey(master: master, fileID: fileID)
+    }
+}
+
+/// The content isn't the one a `FileKey` was made for any more.
+public struct StaleFileKey: Error {
+    public init() {}
 }
 
 /// Random-access reads and writes on one encrypted file. The content may start at
@@ -71,12 +89,22 @@ public enum EncFormat {
 public final class EncryptedFile {
     public let url: URL
     private let fd: Int32
-    private let master: SymmetricKey
+    /// Nil when only this file's own key is here: it can then be read, and nothing more.
+    private let master: SymmetricKey?
     private let base: Int64
     private var fileID: Data?
     private var key: SymmetricKey?
 
-    public init(url: URL, master: SymmetricKey, writable: Bool, base: Int64 = 0) throws {
+    public convenience init(url: URL, master: SymmetricKey, writable: Bool, base: Int64 = 0) throws {
+        try self.init(url: url, master: master, only: nil, writable: writable, base: base)
+    }
+
+    /// To read only. Throws StaleFileKey if the content isn't the one the key was made for.
+    public convenience init(url: URL, key: FileKey, base: Int64 = 0) throws {
+        try self.init(url: url, master: nil, only: key, writable: false, base: base)
+    }
+
+    private init(url: URL, master: SymmetricKey?, only: FileKey?, writable: Bool, base: Int64) throws {
         self.url = url
         self.master = master
         self.base = base
@@ -89,7 +117,10 @@ public final class EncryptedFile {
             throw ShrugError("\(url.lastPathComponent) is cut short (damaged file)")
         }
         let size = encryptedSize
-        if size == 0 { return } // no content yet: the header is written on first write
+        if size == 0 { // no content yet: the header is written on first write
+            guard only == nil else { throw StaleFileKey() }
+            return
+        }
         guard size >= Int64(EncFormat.headerSize) else { throw ShrugError("\(url.lastPathComponent) is not a Shrug file") }
         var header = Data(count: EncFormat.headerSize)
         let n = header.withUnsafeMutableBytes { pread(fd, $0.baseAddress, EncFormat.headerSize, off_t(base)) }
@@ -98,8 +129,9 @@ public final class EncryptedFile {
         }
         let chunk = header.subdata(in: 24..<28).withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
         guard chunk == UInt32(EncFormat.chunkSize) else { throw ShrugError("Unsupported chunk size in \(url.lastPathComponent)") }
+        guard only == nil || only?.fileID == id else { throw StaleFileKey() }
         fileID = id
-        key = EncFormat.fileKey(master: master, fileID: id)
+        key = only?.key ?? master.map { EncFormat.fileKey(master: $0, fileID: id) }
     }
 
     deinit { Darwin.close(fd) }
@@ -143,6 +175,7 @@ public final class EncryptedFile {
     /// Copies the content into a new file at `url`, after `prefix`, under a fresh file id: sealed
     /// with `master` if given, or else with the key this file is sealed with.
     public func reencrypt(to url: URL, prefix: Data, master newMaster: SymmetricKey? = nil) throws -> EncryptedFile {
+        guard let master else { throw EncryptedFile.readOnly }
         guard FileManager.default.createFile(atPath: url.path, contents: prefix, attributes: [.posixPermissions: 0o600]) else {
             throw ShrugError("Cannot create \(url.lastPathComponent)")
         }
@@ -161,7 +194,10 @@ public final class EncryptedFile {
         off_t(base + Int64(EncFormat.headerSize + index * EncFormat.recordSize))
     }
 
+    private static let readOnly = ShrugError("A file opened with only its own key can't be changed or sealed again")
+
     private func ensureHeader() throws -> (Data, SymmetricKey) {
+        guard let master else { throw EncryptedFile.readOnly }
         if let fileID, let key { return (fileID, key) }
         let id = ShrugCrypto.random(16)
         let header = EncFormat.header(fileID: id)

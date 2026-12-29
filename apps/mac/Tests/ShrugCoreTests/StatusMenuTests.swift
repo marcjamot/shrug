@@ -158,8 +158,49 @@ final class StatusMenuTests: XCTestCase {
             .action("Open Shrug Folder", .openFolder),
             .action("Open ShrugDisk", .openDisk),
         ])
-        s.groups = []
+        s.open = [OpenInfo(id: 7, path: "staging/synced/kube/config"),
+                  OpenInfo(id: 8, path: "staging/synced/token", who: "Terminal (ttys003)")]
+        XCTAssertEqual(StatusMenu(s).lines[4...11], [
+            .info("Groups:"),
+            .action("  prod: unlocked (click to lock)", .lockGroup("prod")),
+            .action("  staging: locked (click to unlock)", .unlockGroup("staging")),
+            .separator,
+            .info("Open in locked groups:"),
+            .action("  staging/synced/kube/config: every program (click to lock)", .revoke(7)),
+            .action("  staging/synced/token: Terminal (ttys003) (click to lock)", .revoke(8)),
+            .separator,
+        ])
+        let at = Date(timeIntervalSince1970: 2_000_000_000)
+        let utc = TimeZone(identifier: "UTC")!
+        s.received = [ReceiptInfo(at: at, program: "kubectl", path: "prod/synced/token", how: .read),
+                      ReceiptInfo(at: at, program: "a program, through ~/Shrug", path: "prod/synced/kube/config", how: .briefly),
+                      ReceiptInfo(at: at, program: "ssh, in Code", path: "prod/synced/ssh/deploy", how: .signed, count: 3)]
+        XCTAssertEqual(StatusMenu(s, zone: utc).lines[11...16], [
+            .separator,
+            .info("Used a secret since Shrug unlocked:"),
+            .text("  03:33 kubectl: prod/synced/token", full: "03:33 kubectl: read prod/synced/token"),
+            .text("  03:33 a program, through ~/Shrug: prod/synced/kube/config",
+                  full: "03:33 a program, through ~/Shrug: was able to read prod/synced/kube/config for 5 seconds"),
+            .text("  03:33 ssh, in Code: signed with prod/synced/ssh/deploy (3…",
+                  full: "03:33 ssh, in Code: signed with prod/synced/ssh/deploy (3 times)"),
+            .separator,
+        ])
+        s.received = (0..<10).map { ReceiptInfo(at: at, program: "p\($0)", path: "prod/synced/x", how: .read) }
+        let lines = StatusMenu(s, zone: utc).lines
+        XCTAssertEqual(lines[13], .text("  03:33 p2: prod/synced/x", full: "03:33 p2: read prod/synced/x"), "the latest eight")
+        XCTAssertEqual(lines[21], .info("  and 2 more ('shrug status' lists more)"))
+        (s.groups, s.open, s.received) = ([], [], [])
         XCTAssertFalse(StatusMenu(s).lines.contains(.info("Groups:")))
+        XCTAssertFalse(StatusMenu(s).lines.contains(.info("Open in locked groups:")))
+        XCTAssertFalse(StatusMenu(s).lines.contains(.info("Used a secret since Shrug unlocked:")))
+    }
+
+    func testTheMenuCountsTheKeysOfTheSSHAgentWhenThereAreAny() {
+        var s = unlocked()
+        s.agent = AgentInfo(socket: "/Users/someone/.shrug/agent.sock", keys: 1)
+        XCTAssertTrue(StatusMenu(s).lines.contains(.info("SSH agent: 1 key")))
+        s.agent?.keys = 0
+        XCTAssertFalse(StatusMenu(s).lines.contains { if case .info(let text) = $0 { text.hasPrefix("SSH agent:") } else { false } })
     }
 
     func testTheMenuWhileLockedNamesNoGroup() {
@@ -174,6 +215,7 @@ final class StatusMenuTests: XCTestCase {
         s.problem = syncProblem
         s.waiting = 1
         s.trustedHere = "home"
+        s.agent = AgentInfo(socket: "/Users/someone/.shrug/agent.sock", keys: 2)
         s.links = [link("~/.kube/config", .ok), link("~/.npmrc", .needsYou, "a folder is in the way"),
                    link("~/.aws/config", .yourChoice), link("~/.netrc", .handling, "not placed yet")]
         s.notices = ["Shrug repaired this Mac's keys file."]
@@ -188,6 +230,7 @@ final class StatusMenuTests: XCTestCase {
             .info("1 waiting to upload"),
             .info("Profile: work"),
             .info("Trusted network: home"),
+            .info("SSH agent: 2 keys"),
             .separator,
             .info("Notices:"),
             .notice("  Shrug repaired this Mac's keys file.", full: "Shrug repaired this Mac's keys file."),

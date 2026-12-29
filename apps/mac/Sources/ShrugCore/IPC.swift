@@ -21,13 +21,17 @@ public struct IPCResponse: Codable, Sendable {
     /// Profile names, the paths of the links waiting for you to agree to them, or with
     /// "password-needed" the group the password has to unlock, if it's one.
     public var list: [String]?
+    /// The files that "get" or "run" asked for, in that order, in base64.
+    public var secrets: [String]?
 
-    public init(ok: Bool, message: String, code: String? = nil, status: StatusInfo? = nil, list: [String]? = nil) {
+    public init(ok: Bool, message: String, code: String? = nil, status: StatusInfo? = nil, list: [String]? = nil,
+                secrets: [String]? = nil) {
         self.ok = ok
         self.message = message
         self.code = code
         self.status = status
         self.list = list
+        self.secrets = secrets
     }
 }
 
@@ -80,6 +84,97 @@ public struct GroupInfo: Codable, Equatable, Sendable {
     }
 }
 
+/// A file of a locked group that is open by itself, for status.
+public struct OpenInfo: Codable, Equatable, Sendable {
+    public var id: Int
+    /// As ~/Shrug shows it: "prod/synced/kube/config".
+    public var path: String
+    /// The terminal it's open in ("Terminal (ttys003)"), or nil for every program.
+    public var who: String?
+    /// Only for signing with it, as an SSH key.
+    public var signing: Bool
+    /// Set when it's only open for a few seconds.
+    public var until: Date?
+
+    public init(id: Int, path: String, who: String? = nil, signing: Bool = false, until: Date? = nil) {
+        self.id = id
+        self.path = path
+        self.who = who
+        self.signing = signing
+        self.until = until
+    }
+
+    /// "every program", "every program, for a few seconds", "Terminal (ttys003), signing only".
+    var openTo: String {
+        (who ?? "every program") + (until == nil ? "" : ", for a few seconds") + (signing ? ", signing only" : "")
+    }
+}
+
+/// A file of Shrug's that a program got, or had something signed with, for status.
+public struct ReceiptInfo: Codable, Equatable, Sendable {
+    /// Text, so that an older `shrug` can still read a status with a new one in it.
+    public struct How: RawRepresentable, Codable, Equatable, Sendable {
+        public let rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+        public static let read = How(rawValue: "read")
+        public static let signed = How(rawValue: "signed")
+        /// Open to every program for `briefSeconds`.
+        public static let briefly = How(rawValue: "briefly")
+    }
+
+    public static let briefSeconds = 5
+
+    /// The last time.
+    public var at: Date
+    /// "kubectl (through shrug run), in Terminal (ttys003)".
+    public var program: String
+    /// As ~/Shrug shows it: "prod/synced/token".
+    public var path: String
+    public var how: How
+    public var count: Int
+
+    public init(at: Date, program: String, path: String, how: How, count: Int = 1) {
+        self.at = at
+        self.program = program
+        self.path = path
+        self.how = how
+        self.count = count
+    }
+
+    /// "read prod/synced/token".
+    var what: String {
+        switch how {
+        case .signed: "signed with \(path)"
+        case .briefly: "was able to read \(path) for \(ReceiptInfo.briefSeconds) seconds"
+        default: "read \(path)"
+        }
+    }
+
+    /// "14:02".
+    func time(in zone: TimeZone) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = calendar.dateComponents([.hour, .minute], from: at)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    /// " (3 times)", or nothing for once.
+    var times: String { count > 1 ? " (\(count) times)" : "" }
+}
+
+/// The SSH agent, for status.
+public struct AgentInfo: Codable, Equatable, Sendable {
+    /// Where ssh finds it.
+    public var socket: String
+    /// How many keys it offers.
+    public var keys: Int
+
+    public init(socket: String, keys: Int) {
+        self.socket = socket
+        self.keys = keys
+    }
+}
+
 /// ~/ShrugDisk, for status: there while Shrug is unlocked, or when something is wrong with it.
 public struct DiskInfo: Codable, Sendable {
     /// Where it shows (~/ShrugDisk).
@@ -127,6 +222,13 @@ public struct StatusInfo: Codable, Sendable {
     public var opensAtLogin: Bool?
     /// The groups besides the default one, by name.
     public var groups: [GroupInfo]?
+    /// The files of locked groups that are open by themselves.
+    public var open: [OpenInfo]?
+    /// What programs got since Shrug unlocked, the latest last, and how many more came before those.
+    public var received: [ReceiptInfo]?
+    public var receivedBefore: Int?
+    /// Nil: it isn't running.
+    public var agent: AgentInfo?
 
     public init(setUp: Bool, unlocked: Bool, touchID: Bool, mounted: Bool, mount: String, device: String? = nil,
                 macs: [String] = [], profile: String? = nil, storage: String? = nil, online: Bool? = nil,
@@ -221,6 +323,17 @@ public enum UnixSocket {
         return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : nil
     }
 
+    /// Whether `fd` is a connection to a server's Unix socket, as Shrug's is, and not to a socket without a name,
+    /// as programs make to talk with those they start.
+    public static func leadsToServer(_ fd: Int32) -> Bool {
+        var peer = sockaddr_un()
+        var size = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let r = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &size) }
+        }
+        return r == 0 && peer.sun_family == sa_family_t(AF_UNIX) && peer.sun_path.0 != 0
+    }
+
     public static func listen(_ path: String) throws -> Int32 {
         if let probe = try? connect(path) {
             close(probe)
@@ -235,7 +348,7 @@ public enum UnixSocket {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         umask(old)
-        guard r == 0, Darwin.listen(fd, 16) == 0 else {
+        guard r == 0, Darwin.listen(fd, SOMAXCONN) == 0 else {
             close(fd)
             throw ShrugError("Cannot listen on \(path): \(String(cString: strerror(errno)))")
         }
@@ -276,9 +389,10 @@ public enum UnixSocket {
         }
     }
 
-    /// One JSON value on one line.
+    /// One JSON value on one line. It may hold a password or a file: overwritten once sent.
     public static func send<T: Encodable>(_ value: T, to fd: Int32) throws {
         var data = try JSONFile.encode(value)
+        defer { Wipe.data(&data) }
         data.removeAll { $0 == 0x0A }
         data.append(0x0A)
         guard Descriptor.writeAll(fd, data) else { throw ShrugError("The connection to Shrug broke") }
@@ -298,7 +412,8 @@ public enum IPCClient {
     /// The same over a connection already made.
     public static func send(_ request: IPCRequest, over fd: Int32) throws -> IPCResponse {
         try UnixSocket.send(request, to: fd)
-        guard let line = UnixSocket.readLine(fd, limit: answerLimit) else { throw ShrugError("No answer from Shrug") }
+        guard var line = UnixSocket.readLine(fd, limit: answerLimit) else { throw ShrugError("No answer from Shrug") }
+        defer { Wipe.data(&line) }
         return try JSONFile.decode(IPCResponse.self, from: line)
     }
 

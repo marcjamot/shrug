@@ -9,6 +9,11 @@ func die(_ message: String) -> Never {
     exit(1)
 }
 
+// Shrug believes what this program sends it, and macOS only tells which program last used a connection. Another
+// one could connect to Shrug, write a request and start this one with that connection for its input or output, so
+// that the request looks like this one's: then it neither reads nor writes.
+if [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO].contains(where: UnixSocket.leadsToServer) { exit(1) }
+
 let command: ShrugCommand
 switch Arguments.read(Array(CommandLine.arguments.dropFirst())) {
 case .success(let read): command = read
@@ -67,6 +72,38 @@ func send(_ cmd: String, _ a: [String: String] = [:]) -> IPCResponse {
     return rawSend(cmd, a)
 }
 
+/// The files a program gets from Shrug. Never asks for the Shrug password here, as `send` does:
+/// this terminal may be driven by the very program that wants them. Shrug's window takes it.
+func secrets(_ cmd: String, _ a: [String: String], count: Int) -> [Data] {
+    let r = rawSend(cmd, a)
+    guard r.ok else { die(r.message) }
+    let found = (r.secrets ?? []).compactMap { Data(base64Encoded: $0) }
+    guard found.count == count else { die("Can't read Shrug's answer") }
+    return found
+}
+
+/// A file as ~/Shrug shows it, also when it's given as a path into that folder.
+func shown(_ file: String) -> String {
+    guard let shown = Arguments.file(file, mounts: [paths.mount.path, paths.canonical(paths.mount)], home: paths.home.path,
+                                     folder: FileManager.default.currentDirectoryPath) else { die("\(file) isn't in ~/Shrug") }
+    return shown
+}
+
+/// The program a shell would start for a command: that file if it has a "/" in it, else the first in PATH.
+func program(_ command: String) -> String? {
+    let folders = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")
+        .split(separator: ":", omittingEmptySubsequences: false).map { $0.isEmpty ? "." : $0 }
+    let places = command.contains("/") ? [command] : folders.map { "\($0)/\(command)" }
+    return places.map { place in
+        if place.hasPrefix("/") { return place }
+        return FileManager.default.currentDirectoryPath + "/" + (place.hasPrefix("./") ? String(place.dropFirst(2)) : place)
+    }.first { place in
+        var isFolder: ObjCBool = false
+        return FileManager.default.fileExists(atPath: place, isDirectory: &isFolder) && !isFolder.boolValue
+            && access(place, X_OK) == 0
+    }
+}
+
 func run(_ cmd: String, _ a: [String: String] = [:]) -> Never { run(send(cmd, a)) }
 
 func run(_ r: IPCResponse) -> Never {
@@ -111,8 +148,10 @@ case .status:
     guard r.ok, let s = r.status else { die(r.message) }
     for line in s.text(home: paths.home.path) { print(line) }
 
-case .unlock(let password, let group):
-    var a: [String: String] = group.map { ["group": $0] } ?? [:]
+case .unlock(let password, let group, let file):
+    var a: [String: String] = [:]
+    a["group"] = group
+    a["file"] = file.map(shown)
     if !password {
         let r = send("unlock", a)
         if r.ok { print(r.message); exit(0) }
@@ -121,8 +160,30 @@ case .unlock(let password, let group):
     a["password"] = ask("Shrug password", secret: true)
     run("unlock", a)
 
-case .lock(let group):
-    run("lock", group.map { ["group": $0] } ?? [:])
+case .lock(let group, let file):
+    var a: [String: String] = [:]
+    a["group"] = group
+    a["file"] = file.map(shown)
+    run("lock", a)
+
+case .get(let file):
+    let content = secrets("get", ["path": shown(file)], count: 1)[0]
+    guard Descriptor.writeAll(STDOUT_FILENO, content) else { die("Can't print the file: \(String(cString: strerror(errno)))") }
+
+case .run(let env, let command):
+    guard let program = program(command[0]) else { die("Can't find the command '\(command[0])'") }
+    let files = env.map { shown($0.file) }
+    guard let json = try? JSONFile.encode(files) else { die("Can't send the request") }
+    let contents = secrets("run", ["paths": String(decoding: json, as: UTF8.self), "command": program], count: files.count)
+    for (i, content) in contents.enumerated() {
+        guard let value = EnvSecret.value(of: content) else {
+            die("\(files[i]) isn't plain text, so it can't go in an environment variable")
+        }
+        setenv(env[i].name, value, 1)
+    }
+    var arguments = command.map { strdup($0) } + [nil]
+    execv(program, &arguments)
+    die("Can't run \(command[0]): \(String(cString: strerror(errno)))")
 
 case .group(.list):
     run("group")

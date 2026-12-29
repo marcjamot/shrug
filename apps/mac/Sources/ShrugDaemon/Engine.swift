@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import ShrugCore
 import ShrugNFS
 
@@ -41,6 +42,9 @@ struct LocalState: Codable {
     /// The groups in the vault besides the default one, as the bucket last had them. Nil in
     /// state saved before there were groups.
     var groups: [KnownGroup]?
+    /// The files in the `ssh` folders and their public keys (see Agent). Nil in state saved
+    /// before there was an SSH agent.
+    var sshKeys: [SSHKeyRecord]?
 }
 
 /// A group this Mac knows: its record, and the bucket version that came from.
@@ -77,19 +81,21 @@ public struct PasswordNeeded: Error, CustomStringConvertible {
 }
 
 /// A lock came after this unlock was received and before it took effect, so Shrug stays locked
-/// (see `Engine.opened`).
+/// (see `Engine.opened`). The same for a group, or for one file of it.
 struct LockedMeanwhile: Error, CustomStringConvertible {
-    var description: String { "Shrug was locked again before it finished unlocking" }
+    var what = "Shrug"
+    var description: String { "\(what) was locked again before it finished unlocking" }
 }
 
 /// Owns the lock state and the rules around it.
 ///
-/// Locked: no keys, no bucket credentials and no file names in memory, and no
-/// contact with the storage. Shrug locks when the screen locks, the Mac sleeps or you switch
-/// to another user. While locked, a program that needs a file makes Shrug ask to unlock (a
-/// fingerprint, or the Shrug password where Touch ID can't unlock), unless you're away from
-/// the screen: behind the lock screen, or with another user at it, nobody could answer, so the
-/// program is refused without asking. The Mac's password never unlocks.
+/// Locked: no keys (only the public halves of SSH keys, see Agent), no bucket credentials and
+/// no file names in memory, and no contact with the storage. Shrug locks when the screen locks,
+/// the Mac sleeps or you switch to another user. While locked, a program that needs a file
+/// makes Shrug ask to unlock (a fingerprint, or the Shrug password where Touch ID can't
+/// unlock), unless you're away from the screen: behind the lock screen, or with another user at
+/// it, nobody could answer, so the program is refused without asking. The Mac's password never
+/// unlocks.
 ///
 /// The one exception: on a network you trust (`shrug trust`), a screen lock doesn't lock
 /// Shrug. It stays unlocked until the Mac leaves that network, sleeps, or you switch users.
@@ -99,8 +105,9 @@ struct LockedMeanwhile: Error, CustomStringConvertible {
 /// if you left with files on it (see `lockNow`).
 ///
 /// Unlocking opens the default group only. Every other group stays locked, its names visible
-/// and its contents not, until a program needs a file in it and you agree (a fingerprint), or
-/// you unlock it yourself. A group locks whenever Shrug does, and stays unlocked wherever
+/// and its contents not, until you unlock it. When a program needs a file in a locked group you
+/// choose how much opens: that file, for a moment or until it's locked again (see Access), or the
+/// whole group (see Asking). A group locks whenever Shrug does, and stays unlocked wherever
 /// Shrug does (see Groups.swift).
 public final class Engine {
     public let paths: ShrugPaths
@@ -131,10 +138,12 @@ public final class Engine {
     /// is the state Shrug ends in: an unlock gives up if this moved on since it was received and
     /// Shrug is still locked, which only a lock since then leaves it (see `opened`).
     private var generation = 0
-    private var deniedUntil: Date?
-    /// A program was refused while you were away, and that was recorded (see `awayFromScreen`).
-    private var refusedWhileAway = false
+    /// Added to the times programs see, which makes the kernel drop what it kept: every file's and
+    /// folder's (`globalEpoch`), or one file's, by its stored path. Both are taken from one
+    /// counter, so a file never gets back a time it had before.
+    private var lastEpoch: UInt64 = 0
     private var globalEpoch: UInt64 = 0
+    private var fileEpochs: [String: UInt64] = [:]
     var lastEventText: String?
     private var previewers: [String: (Bool, Date)] = [:]
     private var passDue: Date?
@@ -154,6 +163,9 @@ public final class Engine {
     var fs: VaultFS!
     var replicator: Replicator!
     var disk: WorkDisk!
+    var asking: Asking!
+    var access: Access!
+    var agent: Agent!
     var nfs: NFSServer?
     var ipc: IPCServer?
     var timer: DispatchSourceTimer?
@@ -166,27 +178,38 @@ public final class Engine {
 
     /// Asks for the Shrug password when a program needs ~/Shrug and Touch ID can't unlock
     /// (you chose the password, no fingerprint in reach, no copy of the keys Touch ID may
-    /// use). Gets what the program is doing, and the group it needs if that isn't the default
-    /// one (`unlockGroup` then takes the password); calls `done` once the question is closed,
-    /// after unlocking if it was answered. The menu bar app shows a dialog; without it, access
-    /// is refused quietly. Not asked while you're away from the screen (see `unlockForAccess`).
-    public var askPassword: ((_ why: String, _ group: String?, _ done: @escaping () -> Void) -> Void)?
+    /// use). Gets what the program wants, and the group it needs if that isn't the default one;
+    /// calls `answer` once, off the main thread, with the password or nil. That unlocks, or throws
+    /// why it didn't. Once `isOver`, nothing does: the question closes. The menu bar app shows a
+    /// dialog; without it, access is refused quietly. Not asked while you're away from the screen
+    /// (see `Asking`).
+    public var askPassword: ((_ why: String, _ group: String?, _ isOver: @escaping () -> Bool,
+                              _ answer: @escaping (_ password: String?) throws -> Void) -> Void)?
 
     /// Stops the app, as a signal does, when `shrug quit` asks: called on the socket's thread once
     /// the answer is sent.
     public var onQuit: (() -> Void)?
 
+    /// Shows the question when a program wants a file of a locked group. The menu bar app has a
+    /// window for it; without one, the narrowest answer is asked for with Touch ID (see `Asking`).
+    public var prompter: AccessPrompter?
+
+    /// Which programs have a file open; tests stand in for it.
+    var holders: (String) -> [String] = ProcessFinder.holders(of:)
+    /// How long a read waits for that.
+    var holdersTimeout: TimeInterval = 1
+    private let holdersQueue = DispatchQueue(label: "shrug.holders")
+
     /// Opening at login, through macOS; tests stand in for it.
     var loginItem = LoginItem.system
+
+    /// Opens the storage at every unlock; tests stand in for it.
+    var makeStorage = Storage.make
 
     /// Seconds between passes over the bucket while unlocked (SHRUG_SYNC_SECONDS).
     let syncInterval: Int
     /// Quiet time after a change before it uploads, so one save is one upload (SHRUG_DEBOUNCE_SECONDS).
     let debounce: TimeInterval
-    let denyCooldown: TimeInterval = 3
-    /// A program waiting on ~/Shrug gives up after about 30 seconds (see Mounter.mount), so
-    /// the prompt it caused closes first instead of unlocking for nobody.
-    let accessPromptTimeout: TimeInterval = 25
     /// A Mac that wakes without a lock screen counts as yours again after this long.
     let wakeGrace: TimeInterval = 3
 
@@ -211,6 +234,9 @@ public final class Engine {
         _ = try? logHandle?.seekToEnd()
         fs = VaultFS(engine: self)
         replicator = Replicator(engine: self)
+        asking = Asking(engine: self)
+        access = Access(engine: self)
+        agent = Agent(engine: self)
         self.disk = WorkDisk(engine: self, image: disk ?? SparseDisk(paths: paths, log: { [weak self] in self?.log($0) }))
     }
 
@@ -229,6 +255,7 @@ public final class Engine {
         server.log = { [weak self] in self?.log($0) }
         try server.start()
         nfs = server
+        agent.start()
         do {
             try server.whileMounting { try Mounter.mount(port: server.port, at: paths.mount) }
             mounted = true
@@ -277,6 +304,7 @@ public final class Engine {
     public func stop() {
         guard let ipc else { return }
         lockNow("Shrug quit")
+        agent.stop()
         timer?.cancel()
         timer = nil
         if mounted { Mounter.unmount(paths.mount) }
@@ -373,10 +401,29 @@ public final class Engine {
         return globalEpoch
     }
 
-    /// Makes the kernel drop the contents it kept, on the next open: a group locked.
+    func epoch(of path: String) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return max(globalEpoch, fileEpochs[path] ?? 0)
+    }
+
+    /// Makes the kernel drop the contents it kept, on the next open or read: a group locked.
     func dropCachedContents() {
         lock.lock()
-        globalEpoch += 1
+        lastEpoch += 1
+        globalEpoch = lastEpoch
+        fileEpochs = [:]
+        lock.unlock()
+    }
+
+    /// The same for one file. Locked, the lock has already done it for all of them, and no file's
+    /// name may stay in memory.
+    func dropCachedContents(of path: String) {
+        lock.lock()
+        if _unlocked {
+            lastEpoch += 1
+            fileEpochs[path] = lastEpoch
+        }
         lock.unlock()
     }
 
@@ -430,7 +477,8 @@ public final class Engine {
 
     // MARK: - Unlocking
 
-    public func unlock(password: String?) throws {
+    /// `requester` is the program that asked for it; nil: you did, in the menu.
+    public func unlock(password: String?, for requester: Requester? = nil) throws {
         guard paths.isSetUp else { throw ShrugError("Not set up yet: run ./setup") }
         if isUnlocked { return }
         guard let password else {
@@ -438,10 +486,16 @@ public final class Engine {
             promptLock.lock()
             defer { promptLock.unlock() }
             if isUnlocked { return }
-            try unlockWithTouchID(reason: "unlock your vault")
-            return
+            return try asking.unlock(.shrug, "Shrug", for: requester) { asRequested, isOver in
+                try unlockWithTouchID(reason: asRequested.isEmpty ? "unlock your vault" : "unlock Shrug" + asRequested, isOver: isOver)
+            }
         }
-        let received = currentGeneration
+        try unlock(password: password, received: currentGeneration)
+    }
+
+    /// `received` is `currentGeneration` from when the password was given (see `opened`).
+    func unlock(password: String, received: Int) throws {
+        if isUnlocked { return }
         let cache = KEKCache()
         let (master, local) = try openKeys(password: password, cache: cache)
         if !touchID.isEnrolled {
@@ -461,10 +515,14 @@ public final class Engine {
 
     /// Throws PasswordNeeded when only the Shrug password can unlock now. A copy that can never
     /// open again is removed, so the next password unlock makes a new one.
-    func unlockWithTouchID(reason: String, timeout: TimeInterval = 60) throws {
+    /// `context` holds a fingerprint already given: then nothing is shown. `isOver` closes the
+    /// prompt, and a fingerprint that comes after it opens nothing.
+    func unlockWithTouchID(reason: String, timeout: TimeInterval = 60, context: LAContext? = nil,
+                           isOver: () -> Bool = { false }) throws {
         let keys: Data
         do {
-            keys = try touchID.unlock(reason: reason, timeout: timeout)
+            keys = try context.map(touchID.unlock(authenticated:))
+                ?? touchID.unlock(reason: reason, timeout: timeout, isOver: isOver)
         } catch TouchIDError.invalidated {
             touchID.remove()
             log("the Touch ID copy of the keys no longer opens (fingerprints changed?): the password makes a new one")
@@ -474,6 +532,8 @@ public final class Engine {
         }
         // Received once the finger is accepted, not when the prompt went up.
         let received = currentGeneration
+        // Asked after that is read: a lock from here on is seen by it.
+        if isOver() { throw TouchIDError.cancelled }
         guard keys.count == 64 else {
             touchID.remove()
             throw PasswordNeeded()
@@ -513,7 +573,7 @@ public final class Engine {
         try store.settle()
         if let line = store.repair.logLine { log(line) }
         if let note = store.repair.notice(in: paths.contract(paths.mount), lostLocalLinks: lostLinks) { notifyWhenUnlocked(note) }
-        let storage = try Storage.make(state.storage, state.credentials)
+        let storage = try makeStorage(state.storage, state.credentials)
         let screenNow = screen.current()
         lock.lock()
         guard generation == received else {
@@ -529,9 +589,8 @@ public final class Engine {
         _storage = storage
         _unlocked = true
         generation += 1
-        globalEpoch += 1 // a listing made while locked is out of date now
-        deniedUntil = nil
-        refusedWhileAway = false
+        dropCachedContents() // a listing made while locked is out of date now
+        asking.unlocked()
         reconcileDue = true
         passDue = clock.now()
         reopen = .no
@@ -711,7 +770,9 @@ public final class Engine {
         _store = nil
         _storage = nil
         generation += 1
-        globalEpoch += 1 // makes the kernel drop cached contents on the next open
+        dropCachedContents()
+        access.lockAll()
+        asking.locked()
         passDue = nil
         previewers = [:]
         lastScreen = nil
@@ -747,7 +808,7 @@ public final class Engine {
     func screenUnlocked() {
         lock.lock()
         let waiting = reopen != .no
-        refusedWhileAway = false
+        asking.backAtScreen()
         lock.unlock()
         if waiting { askToReopen() }
     }
@@ -777,96 +838,24 @@ public final class Engine {
         lock.lock()
         let ask = !_unlocked && reopen != .no
         reopen = .no
+        let isOver = asking.lockedSinceNow()
         lock.unlock()
         guard ask, paths.isSetUp, touchID.isEnrolled || askPassword != nil else { return }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             promptLock.lock()
             defer { promptLock.unlock() }
-            if isUnlocked { return }
+            if isUnlocked || isOver() { return }
             do {
                 guard touchID.isEnrolled else { throw PasswordNeeded() }
-                try unlockWithTouchID(reason: "unlock and open \(disk.shown) again")
+                try unlockWithTouchID(reason: "unlock and open \(disk.shown) again", isOver: isOver)
             } catch is PasswordNeeded {
-                _ = passwordUnlock("\(disk.shown) was open when you left", until: Date().addingTimeInterval(60))
+                _ = asking.passwordUnlock("\(disk.shown) was open when you left", until: Date().addingTimeInterval(60),
+                                          isOver: isOver)
             } catch {
+                if isOver() { return }
                 event("Stayed locked: \(disk.shown) opens again when Shrug unlocks", log: "stayed locked at the screen")
             }
         }
-    }
-
-    /// For the virtual folder: unlock with Touch ID if possible, else with the Shrug password
-    /// if the menu bar app can ask for it, else refuse quietly. While you're away from the
-    /// screen, refuse without asking: nobody could answer, and a password dialog would still be
-    /// waiting when you're back. The first access once the screen is yours again asks.
-    /// The NFS request doesn't say which program sent it, so the prompt can't either:
-    /// "Shrug is trying to unlock because a program is <doing> <path>."
-    ///
-    /// With `group`, the same for a group that is locked while a program needs a file in it.
-    /// One prompt unlocks the group, and Shrug with it if that is locked too: the group's
-    /// Touch ID copy holds both. Where no fingerprint can open the group (no copy yet: it came
-    /// from another Mac since the last password unlock), the menu bar app asks for the Shrug
-    /// password. "Shrug is trying to unlock <group> because a program is <doing> <path>."
-    func unlockForAccess(_ doing: String, _ path: String, group: String? = nil) -> Bool {
-        func isOpen() -> Bool { group.map(isGroupOpen) ?? isUnlocked }
-        func canFinger() -> Bool { group.map { groupTouch($0)?.isEnrolled == true } ?? touchID.isEnrolled }
-        if isOpen() { return true }
-        guard !refusing, canFinger() || askPassword != nil else { return false }
-        let why = "a program is \(doing) \(Engine.shown(path))"
-        if awayFromScreen(why) { return false }
-        promptLock.lock()
-        defer { promptLock.unlock() }
-        if isOpen() { return true }
-        // Waited behind a prompt that was just cancelled: don't ask again right away.
-        if refusing { return false }
-        // Or the screen locked meanwhile.
-        if awayFromScreen(why) { return false }
-        // The program gives up after about 30 seconds, whichever way it's asked.
-        let deadline = Date().addingTimeInterval(accessPromptTimeout)
-        do {
-            guard canFinger() else { throw PasswordNeeded() }
-            if let group {
-                try unlockGroupWithTouchID(group, reason: "unlock \(group) because \(why)", timeout: accessPromptTimeout)
-            } else {
-                try unlockWithTouchID(reason: "unlock because \(why)", timeout: accessPromptTimeout)
-            }
-            return true
-        } catch is PasswordNeeded {
-            if passwordUnlock(why, group: group, until: deadline) { return true }
-        } catch {}
-        lock.lock()
-        deniedUntil = clock.now().addingTimeInterval(denyCooldown)
-        lock.unlock()
-        if let group {
-            event("\(group) stayed locked: \(why)", log: "a group stayed locked")
-        } else {
-            event("Stayed locked: \(why)", log: "stayed locked")
-        }
-        return false
-    }
-
-    /// Whether the lock screen or the login window is up, or another user is at the screen.
-    /// The first refusal for it is recorded, not every one: a program that keeps trying would
-    /// fill the log. The screen being yours again (or an unlock) starts over. Not knowing
-    /// (outside a login session) isn't away: Shrug asks, as it always has.
-    private func awayFromScreen(_ why: String) -> Bool {
-        guard let now = screen.current() else { return false }
-        let away = now.locked || !now.ours
-        lock.lock()
-        let first = away && !refusedWhileAway
-        refusedWhileAway = away
-        lock.unlock()
-        if first { event("Stayed locked while you were away: \(why)", log: "stayed locked while away from the screen") }
-        return away
-    }
-
-    /// Asks for the Shrug password (see `askPassword`) and waits for the answer, but not past
-    /// `deadline`. An answer that comes later still unlocks, for the program's next try.
-    private func passwordUnlock(_ why: String, group: String? = nil, until deadline: Date) -> Bool {
-        guard let ask = askPassword else { return false }
-        let closed = DispatchSemaphore(value: 0)
-        ask(why, group) { closed.signal() }
-        _ = closed.wait(timeout: .now() + max(1, deadline.timeIntervalSinceNow))
-        return group.map(isGroupOpen) ?? isUnlocked
     }
 
     /// A path as it may appear in a system prompt. Names come from whatever program asked, so
@@ -887,23 +876,21 @@ public final class Engine {
         return String(clean.prefix(limit / 2 - 1)) + "…" + String(clean.suffix(limit / 2))
     }
 
-    private var refusing: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return deniedUntil.map { $0 > clock.now() } ?? false
-    }
-
     /// For commands: immediate when unlocked, otherwise one Touch ID prompt. PasswordNeeded
-    /// when only the Shrug password can unlock (the command line then asks for it).
-    func requireUnlocked(_ reason: String) throws {
+    /// when only the Shrug password can unlock (the command line then asks for it). `requester` as for `unlock`.
+    func requireUnlocked(_ reason: String, for requester: Requester?) throws {
         if isUnlocked { return }
         guard touchID.isEnrolled else { throw PasswordNeeded() }
         promptLock.lock()
         defer { promptLock.unlock() }
         if isUnlocked { return }
         do {
-            try unlockWithTouchID(reason: reason)
+            try asking.unlock(.shrug, "Shrug", for: requester) { asRequested, isOver in
+                try unlockWithTouchID(reason: reason + asRequested, isOver: isOver)
+            }
         } catch let e as PasswordNeeded {
+            throw e
+        } catch let e as Refused {
             throw e
         } catch {
             throw ShrugError("Shrug stayed locked: \(error)")
@@ -912,21 +899,45 @@ public final class Engine {
 
     // MARK: - Previews
 
-    /// Whether the program reading a file is Finder, Quick Look or Spotlight, which would
-    /// otherwise download every remote/ file you browse past.
-    func isPreviewer(reading path: String) -> Bool {
-        lock.lock()
-        if let (answer, at) = previewers[path], clock.now().timeIntervalSince(at) < 10 {
-            lock.unlock()
-            return answer
+    /// Whether Finder, Quick Look or Spotlight may be what reads a file: any of them has it open.
+    /// They would otherwise download every remote/ file you browse past, and raise a question for
+    /// every file of a locked group. `ifUnsure` is the answer when it can't be found out in time.
+    /// The search runs on a queue of its own, because it could end up waiting for the very read
+    /// that asked for it.
+    func isPreviewer(reading path: String, ifUnsure: Bool) -> Bool {
+        if let known = knownPreviewer(reading: path) { return known }
+        var answer = ifUnsure
+        let found = DispatchSemaphore(value: 0)
+        let search = DispatchWorkItem { [self] in
+            // Reads of one file come several at a time: the first search does for all of them.
+            answer = knownPreviewer(reading: path) ?? findPreviewer(reading: path)
+            found.signal()
         }
-        lock.unlock()
-        let mountPath = (ShrugPaths.realpath(paths.mount.path) ?? paths.mount.path) + "/" + GroupPath.shown(path)
-        let name = ProcessFinder.holder(of: mountPath) ?? ""
-        let previewer = ["Finder", "QuickLook", "com.apple.quicklook", "quicklookd", "mds", "mdworker", "Thumbnail",
-                         "iconservices"].contains { name.hasPrefix($0) }
+        holdersQueue.async(execute: search)
+        guard found.wait(timeout: .now() + holdersTimeout) == .success else {
+            search.cancel()
+            log("couldn't tell in time which program reads a file")
+            return ifUnsure
+        }
+        return answer
+    }
+
+    private func knownPreviewer(reading path: String) -> Bool? {
+        let now = clock.now()
         lock.lock()
-        previewers[path] = (previewer, clock.now())
+        defer { lock.unlock() }
+        return previewers[path].flatMap { now.timeIntervalSince($0.1) < 10 ? $0.0 : nil }
+    }
+
+    private func findPreviewer(reading path: String) -> Bool {
+        let programs = holders((ShrugPaths.realpath(paths.mount.path) ?? paths.mount.path) + "/" + GroupPath.shown(path))
+        let previewer = programs.contains { name in
+            ["Finder", "QuickLook", "com.apple.quicklook", "quicklookd", "mds", "mdworker", "Thumbnail",
+             "iconservices"].contains { name.hasPrefix($0) }
+        }
+        let now = clock.now()
+        lock.lock()
+        if _unlocked { previewers[path] = (previewer, now) }
         lock.unlock()
         return previewer
     }
@@ -1049,6 +1060,7 @@ public final class Engine {
         checkNetwork()
         checkReopen()
         disk.retry()
+        access.expire()
         lock.lock()
         let store = _unlocked ? _store : nil
         var runPass = false
@@ -1060,7 +1072,9 @@ public final class Engine {
         if runReconcile { reconcileDue = false }
         lock.unlock()
         store?.saveIfNeeded()
-        if runPass { DispatchQueue.global().async { [weak self] in self?.replicator.pass() } }
-        if runReconcile { DispatchQueue.global().async { [weak self] in self?.reconcile() } }
+        // Each keeps the engine for as long as it runs: what it uses doesn't.
+        if store != nil { DispatchQueue.global().async { [self] in agent.tick() } }
+        if runPass { DispatchQueue.global().async { [self] in replicator.pass() } }
+        if runReconcile { DispatchQueue.global().async { [self] in reconcile() } }
     }
 }

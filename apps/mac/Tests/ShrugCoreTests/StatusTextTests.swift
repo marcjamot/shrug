@@ -95,6 +95,51 @@ final class StatusTextTests: XCTestCase {
                        + "old: locked (3 changes wait to upload until it unlocks)")
     }
 
+    func testStatusListsTheFilesThatAreOpenByThemselves() {
+        var s = unlocked([ok])
+        s.groups = [GroupInfo(name: "prod", unlocked: false)]
+        s.open = []
+        XCTAssertFalse(s.text(home: home, now: now).contains { $0.hasPrefix("Open:") })
+        s.open = [OpenInfo(id: 1, path: "prod/synced/kube/config"), OpenInfo(id: 2, path: "prod/synced/token", until: now),
+                  OpenInfo(id: 3, path: "prod/synced/ssh/deploy", who: "Terminal (ttys003)", signing: true)]
+        XCTAssertEqual(Array(s.text(home: home, now: now)[5...8]), [
+            "Groups:    prod: locked",
+            "Open:      prod/synced/kube/config: every program",
+            "           prod/synced/token: every program, for a few seconds",
+            "           prod/synced/ssh/deploy: Terminal (ttys003), signing only",
+        ])
+    }
+
+    func testStatusListsWhatProgramsUsed() throws {
+        var s = unlocked([ok])
+        s.received = []
+        s.receivedBefore = 0
+        XCTAssertFalse(s.text(home: home, now: now).contains { $0.hasPrefix("Used:") })
+        s.received = [
+            ReceiptInfo(at: now, program: "a program, through ~/Shrug", path: "prod/synced/kube/config", how: .briefly),
+            ReceiptInfo(at: now.addingTimeInterval(60), program: "kubectl (through shrug run), in Terminal (ttys003)",
+                        path: "prod/synced/token", how: .read),
+            ReceiptInfo(at: now.addingTimeInterval(120), program: "ssh, in Code", path: "prod/synced/ssh/deploy", how: .signed, count: 3),
+        ]
+        s.receivedBefore = 2
+        let zone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        XCTAssertEqual(Array(s.text(home: home, now: now, zone: zone)[5...8]), [
+            "Used:      03:33  a program, through ~/Shrug: was able to read prod/synced/kube/config for 5 seconds",
+            "           03:34  kubectl (through shrug run), in Terminal (ttys003): read prod/synced/token",
+            "           03:35  ssh, in Code: signed with prod/synced/ssh/deploy (3 times)",
+            "  and 2 more",
+        ])
+    }
+
+    func testStatusShowsWhereTheSSHAgentIsAndHowManyKeysItOffers() {
+        var s = unlocked([ok])
+        XCTAssertFalse(s.text(home: home, now: now).contains { $0.hasPrefix("SSH agent:") }, "it isn't running")
+        for (keys, shown) in [(0, "no keys yet (put one in ~/Shrug/<group>/synced/ssh)"), (1, "offering 1 key"), (3, "offering 3 keys")] {
+            s.agent = AgentInfo(socket: home + "/.shrug/agent.sock", keys: keys)
+            XCTAssertEqual(s.text(home: home, now: now)[5], "SSH agent: ~/.shrug/agent.sock, \(shown)")
+        }
+    }
+
     func testStatusWhileLockedNamesNoLink() {
         var s = StatusInfo(setUp: true, unlocked: false, touchID: false, mounted: true, mount: home + "/Shrug")
         s.disk = DiskInfo(path: home + "/ShrugDisk")

@@ -6,11 +6,11 @@ extension Engine {
     static let trustedLimit = 20
 
     /// Trusts the network this Mac is on now. It makes Shrug less strict, so it takes a
-    /// fingerprint, or the Shrug password, even when Shrug is unlocked.
-    public func trust(name: String?, password: String?) throws -> String {
+    /// fingerprint, or the Shrug password, even when Shrug is unlocked. `requester` as for `unlock`.
+    public func trust(name: String?, password: String?, for requester: Requester? = nil) throws -> String {
         guard paths.isSetUp else { throw ShrugError("Not set up yet: run ./setup") }
         guard network.current() != nil else { throw Engine.noNetwork }
-        try confirm("trust the network this Mac is on", password: password)
+        try confirm("trust the network this Mac is on", password: password, for: requester)
         // Asked again: the answer may have taken a while, and it's this network you agreed to.
         guard let router = network.current() else { throw Engine.noNetwork }
         let wanted = Engine.shown((name ?? "").trimmingCharacters(in: .whitespaces), limit: 40)
@@ -49,8 +49,8 @@ extension Engine {
     }
 
     /// Stops trusting a network: the one named, else the one this Mac is on, else the only one.
-    public func untrust(name: String?) throws -> String {
-        try requireUnlocked("unlock to stop trusting a network")
+    public func untrust(name: String?, for requester: Requester? = nil) throws -> String {
+        try requireUnlocked("unlock Shrug to stop trusting a network", for: requester)
         let trusted = stateCopy()?.trusted ?? []
         guard !trusted.isEmpty else { throw ShrugError("No network is trusted") }
         let gone: TrustedNetwork
@@ -90,7 +90,7 @@ extension Engine {
 
     /// Makes sure it's you, even when Shrug is already unlocked: a fingerprint, or the Shrug
     /// password if one is given. Unlocks too. PasswordNeeded when only the password will do.
-    func confirm(_ reason: String, password: String?) throws {
+    private func confirm(_ reason: String, password: String?, for requester: Requester?) throws {
         if let password {
             _ = try readKeys(password: password)
             try unlock(password: password)
@@ -100,18 +100,20 @@ extension Engine {
         promptLock.lock()
         defer { promptLock.unlock() }
         do {
-            if isUnlocked {
+            try asking.unlock(.network, "this network", for: requester) { asRequested, isOver in
+                guard isUnlocked else { return try unlockWithTouchID(reason: reason + asRequested, isOver: isOver) }
                 do {
-                    _ = try touchID.unlock(reason: reason, timeout: 60)
+                    _ = try touchID.unlock(reason: reason + asRequested, timeout: 60, isOver: isOver)
                 } catch TouchIDError.usePassword {
                     throw PasswordNeeded()
                 } catch TouchIDError.invalidated {
                     throw PasswordNeeded()
                 }
-            } else {
-                try unlockWithTouchID(reason: reason)
+                if isOver() { throw TouchIDError.cancelled }
             }
         } catch let e as PasswordNeeded {
+            throw e
+        } catch let e as Refused {
             throw e
         } catch {
             throw ShrugError("Not confirmed: \(error)")

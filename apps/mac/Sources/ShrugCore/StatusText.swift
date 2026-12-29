@@ -1,8 +1,9 @@
 import Foundation
 
 extension StatusInfo {
-    /// What `shrug status` prints, one line each. `home` is shown as ~; `now` is for "checked … ago".
-    public func text(home: String, now: Date = Date()) -> [String] {
+    /// What `shrug status` prints, one line each. `home` is shown as ~; `now` is for "checked … ago",
+    /// and `zone` for times of day.
+    public func text(home: String, now: Date = Date(), zone: TimeZone = .current) -> [String] {
         var out: [String] = []
         guard setUp else { return ["Not set up. Run ./setup in the repo folder."] }
         func tilde(_ path: String) -> String {
@@ -52,6 +53,21 @@ extension StatusInfo {
         out.append("Storage:   \(storage ?? "-"): \(state)")
         if let groups, !groups.isEmpty {
             out.append("Groups:    " + groups.map { "\($0.name): \($0.state)" }.joined(separator: ", "))
+        }
+        for (i, file) in (open ?? []).enumerated() {
+            out.append((i == 0 ? "Open:      " : "           ") + "\(file.path): \(file.openTo)")
+        }
+        for (i, r) in (received ?? []).enumerated() {
+            out.append((i == 0 ? "Used:      " : "           ") + "\(r.time(in: zone))  \(r.program): \(r.what)\(r.times)")
+        }
+        if let more = receivedBefore, more > 0 { out.append("  and \(more) more") }
+        if let agent {
+            let keys = switch agent.keys {
+            case 0: "no keys yet (put one in ~/Shrug/<group>/synced/ssh)"
+            case 1: "offering 1 key"
+            default: "offering \(agent.keys) keys"
+            }
+            out.append("SSH agent: \(tilde(agent.socket)), \(keys)")
         }
         diskLine()
         if let trusted, !trusted.isEmpty {

@@ -1,3 +1,5 @@
+import Foundation
+
 /// What the menu bar shows for a status: the icon's number and tooltip, and the menu's lines
 /// above Open at Login and Quit. Worked out here so tests can read it; the app only draws it.
 public struct StatusMenu: Equatable, Sendable {
@@ -5,6 +7,8 @@ public struct StatusMenu: Equatable, Sendable {
         case lock, unlock, unlockWithPassword, trustNetwork, stopTrusting, openFolder, openDisk
         /// Unlock or lock the group of that name.
         case unlockGroup(String), lockGroup(String)
+        /// Lock what is open by itself under this id (see `OpenInfo`).
+        case revoke(Int)
     }
 
     public enum Line: Equatable, Sendable {
@@ -18,7 +22,7 @@ public struct StatusMenu: Equatable, Sendable {
         case action(String, Action)
     }
 
-    /// The most things that need you, and the most notices, the menu lists; the rest are counted.
+    /// The most things that need you, receipts, and notices the menu lists; the rest are counted.
     static let listed = 8
     /// The most characters a notice or a problem takes on its line.
     public static let lineLimit = 60
@@ -29,7 +33,8 @@ public struct StatusMenu: Equatable, Sendable {
     public var tooltip: String
     public var lines: [Line] = []
 
-    public init(_ s: StatusInfo) {
+    /// `zone` is for times of day.
+    public init(_ s: StatusInfo, zone: TimeZone = .current) {
         let headline = !s.setUp ? "Shrug: not set up" : s.unlocked ? "Shrug: unlocked" : "Shrug: locked"
         let needsYou = s.needsYou
         count = needsYou.count + s.notices.count
@@ -50,6 +55,9 @@ public struct StatusMenu: Equatable, Sendable {
             if let line = StatusMenu.storageLine(s) { lines.append(.info(line)) }
             if let p = s.profile { lines.append(.info("Profile: \(p)")) }
             if let here = s.trustedHere { lines.append(.info("Trusted network: \(here)")) }
+            if let keys = s.agent?.keys, keys > 0 {
+                lines.append(.info("SSH agent: \(keys == 1 ? "1 key" : "\(keys) keys")"))
+            }
             // Each group with its state; clicking one unlocks or locks it.
             if let groups = s.groups, !groups.isEmpty {
                 if lines.last != .separator { lines.append(.separator) }
@@ -59,6 +67,24 @@ public struct StatusMenu: Equatable, Sendable {
                         ? .action("  \(g.name): unlocked (click to lock)", .lockGroup(g.name))
                         : .action("  \(g.name): locked (click to unlock)", .unlockGroup(g.name)))
                 }
+            }
+            if let open = s.open, !open.isEmpty {
+                if lines.last != .separator { lines.append(.separator) }
+                lines.append(.info("Open in locked groups:"))
+                for file in open {
+                    lines.append(.action("  \(StatusMenu.short(file.path)): \(file.openTo) (click to lock)", .revoke(file.id)))
+                }
+            }
+            if let received = s.received, !received.isEmpty {
+                if lines.last != .separator { lines.append(.separator) }
+                lines.append(.info("Used a secret since Shrug unlocked:"))
+                for r in received.suffix(StatusMenu.listed) {
+                    let who = "\(r.time(in: zone)) \(r.program): "
+                    let text = who + (r.how == .signed ? r.what : r.path) + r.times
+                    lines.append(.text("  " + StatusMenu.short(text), full: who + r.what + r.times))
+                }
+                let more = received.count - StatusMenu.listed
+                if more > 0 { lines.append(.info("  and \(more) more ('shrug status' lists more)")) }
             }
             if !s.notices.isEmpty {
                 if lines.last != .separator { lines.append(.separator) }

@@ -294,6 +294,24 @@ final class DiskTests: ShrugTestCase {
         eventually("unlocked") { a.engine.isUnlocked }
     }
 
+    func testALockEndsTheQuestion() throws {
+        let (a, screen, touch) = try unlockedMac()
+        touch.holding(DispatchSemaphore(value: 0)) // nobody signals it
+        touch.answering { XCTFail("the dialog stayed up") }
+        screen.show(DiskTests.locked)
+        a.engine.screenLocked()
+        screen.show(DiskTests.open)
+        a.engine.screenUnlocked()
+        eventually("asked") { touch.prompts.count == 1 }
+        a.engine.lockNow("test")
+        eventually("the dialog closed") {
+            guard a.engine.promptLock.try() else { return false }
+            a.engine.promptLock.unlock()
+            return true
+        }
+        XCTAssertFalse(a.engine.isUnlocked)
+    }
+
     func testUnlockingAnotherWayTakesTheQuestionBack() throws {
         let (a, screen, touch) = try unlockedMac()
         screen.show(DiskTests.locked)
@@ -314,10 +332,9 @@ final class DiskTests: ShrugTestCase {
         a.engine.disk.settle()
         a.disk.files = ["project"]
         let asked = expectation(description: "asked")
-        a.engine.askPassword = { [password] why, _, done in
+        a.engine.askPassword = { [password] why, _, _, answer in
             XCTAssertEqual(why, "~/ShrugDisk was open when you left")
-            try? a.engine.unlock(password: password)
-            done()
+            try? answer(password)
             asked.fulfill()
         }
         screen.show(DiskTests.locked)

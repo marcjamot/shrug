@@ -198,6 +198,12 @@ final class MemoryTests: ShrugTestCase {
         let local = Masked("the local key", key: a.store.localKey)
         let disk = Masked("the disk key", key: ShrugCrypto.subkey(a.store.localKey, "shrug-disk-v1"))
         try a.write("synced/key", Data("secret".utf8))
+        _ = try secret.withPlain { try a.engine.createGroup("prod", password: String(decoding: $0, as: UTF8.self)) }
+        let group = Masked("the group's key", key: try secret.withPlain {
+            try XCTUnwrap(a.engine.knownGroup("prod")).record.keyring.open(password: String(decoding: $0, as: UTF8.self))
+        })
+        let shared = Masked("the group's content key", key: try XCTUnwrap(a.store.sharedKey("prod/synced/key")))
+        for path in ["prod/synced/key", "prod/synced/locked"] { try a.write(path, Data("secret".utf8)) }
         a.engine.lockNow("test")
 
         try a.engine.unlock(password: nil)
@@ -225,13 +231,26 @@ final class MemoryTests: ShrugTestCase {
         server.stop()
         XCTAssertEqual(answer?.message, "Unlocked")
         XCTAssertEqual(try a.text("synced/key"), "secret")
+        // Files of a group opened by themselves: each has its own key until it's locked, and the
+        // group's keys don't stay.
+        func open(_ path: String) throws -> Masked {
+            _ = try a.engine.unlockFile(path, password: nil)
+            XCTAssertEqual(try a.text(path), "secret")
+            guard case .file(let key?)? = a.engine.access.key(path, for: nil, use: .read) else {
+                throw ShrugError("\(path) isn't open")
+            }
+            return Masked("the key of \(path)", key: key.key)
+        }
+        let file = try open("prod/synced/key")
+        let locked = try open("prod/synced/locked")
+        _ = try a.engine.lockFile("prod/synced/locked")
         // Unlocked, the master key is in memory: a search that misses it would prove nothing below.
-        XCTAssertTrue(MemorySearch.find([master]).contains { $0.name == master.name },
-                      "the search didn't find the master key while unlocked: the search itself is broken")
+        XCTAssertEqual(Set(MemorySearch.find([master, file, locked, group, shared]).map(\.name)), [master.name, file.name],
+                       "a key that should be gone is here, or the search itself is broken")
         a.engine.lockNow("test")
         XCTAssertFalse(a.engine.isUnlocked)
 
-        let hits = MemorySearch.find([master, local, disk, disk.hex("the disk key in hex"), secret])
+        let hits = MemorySearch.find([master, local, disk, disk.hex("the disk key in hex"), secret, file, group, shared])
         XCTAssertTrue(hits.isEmpty, "left in memory after locking: \(hits)")
     }
 }

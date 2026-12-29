@@ -110,7 +110,7 @@ enum Mounter {
             // Fail instead of hanging forever if Shrug stops, but wait out a Touch ID prompt.
             // Without dumbtimer, macOS ignores timeo and estimates it from loopback round
             // trips, giving up after about half a second. Either way, a soft mount never
-            // waits much more than 30 seconds (Engine.accessPromptTimeout stays under that).
+            // waits much more than 30 seconds (Asking.ordinaryTime stays under that).
             "soft", "dumbtimer", "timeo=300", "retrans=2",
             "rsize=65536", "wsize=65536", "noquota", "nobrowse",
         ].joined(separator: ",")
@@ -157,10 +157,13 @@ enum Mounter {
 
 /// Finds which program has a file open.
 enum ProcessFinder {
-    /// Who has `path` open, so the preview filter can tell Finder and Quick Look from other
-    /// programs. (The Touch ID prompt can't use it: a program looks a file up before opening it.)
-    static func holder(of path: String) -> String? {
+    /// Every program that has `path` open, so the preview filter can tell Finder and Quick Look
+    /// from other programs. (A prompt can't name them: another program can have it open too.)
+    /// Looks into every process, and macOS may make it wait for ~/Shrug: never call it from a
+    /// thread that ~/Shrug needs (see `Engine.isPreviewer`).
+    static func holders(of path: String) -> [String] {
         let me = getpid()
+        var found: [String] = []
         for pid in allPIDs() where pid != me {
             for fd in descriptors(of: pid) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
                 var info = vnode_fdinfowithpath()
@@ -168,10 +171,13 @@ enum ProcessFinder {
                                        Int32(MemoryLayout<vnode_fdinfowithpath>.size))
                 guard r > 0 else { continue }
                 let p = withUnsafeBytes(of: &info.pvip.vip_path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-                if p == path { return name(of: pid) }
+                if p == path {
+                    if let name = name(of: pid) { found.append(name) }
+                    break
+                }
             }
         }
-        return nil
+        return found
     }
 
     private static func allPIDs() -> [pid_t] {

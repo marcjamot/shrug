@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import ShrugCore
 
 /// Groups: the folders at the top of ~/Shrug (see GroupPath). `default` opens with Shrug.
@@ -15,17 +16,18 @@ import ShrugCore
 /// So an unlocked Shrug holds nothing that opens a locked group. A group made on another Mac
 /// has no copy here until the next unlock by password; before that, unlocking it takes the
 /// password once. A group locks when Shrug locks, or when you lock it yourself.
+///
+/// One file of a locked group can be opened by itself, by hand (`unlockFile`) or when a program
+/// asks (see Asking). The group's key is then only used to work out that file's own (see Access),
+/// and forgotten.
 extension Engine {
-    /// The copy of a group's key couldn't be this group's: it's from an earlier group of the name.
-    struct WrongGroupKey: Error {}
-
     // MARK: - What this Mac knows
 
     func knownGroup(_ name: String) -> KnownGroup? {
         stateCopy()?.groups?.first { $0.record.name == name }
     }
 
-    private func requireGroup(_ name: String) throws -> KnownGroup {
+    func requireGroup(_ name: String) throws -> KnownGroup {
         guard let group = knownGroup(name) else {
             throw ShrugError("There is no group called '\(name)' ('shrug group' lists them)")
         }
@@ -56,6 +58,7 @@ extension Engine {
         guard sorted != before else { return }
         updateState { $0.groups = sorted }
         for old in before where sorted.first(where: { $0.record.name == old.record.name })?.record.check != old.record.check {
+            access.lock(group: old.record.name)
             store?.closeGroup(old.record.name)
             groupTouch(old.record.name)?.remove()
             // What was read of its remote/ files goes from memory too.
@@ -156,10 +159,11 @@ extension Engine {
 
     // MARK: - Unlocking and locking
 
-    /// Unlocks a group that Shrug knows, with its key. Shrug must be unlocked.
-    private func openGroup(_ name: String, key: SymmetricKey) throws {
-        let known = try requireGroup(name)
-        guard GroupKeys.check(key) == known.record.check else { throw WrongGroupKey() }
+    /// Unlocks a group that Shrug knows, with its key. Shrug must be unlocked. `stamp` is
+    /// `access.locks` from when the unlock was received: the group stays locked if the owner has
+    /// locked anything since.
+    func openGroup(_ name: String, key: SymmetricKey, stamp: Int) throws {
+        _ = try requireGroup(name)
         guard let report = store?.openGroup(name, key: key) else { throw ShrugError("Shrug is locked") }
         if report.changed {
             log("found content of a group whose names were lost: \(report.restored) restored, "
@@ -170,6 +174,11 @@ extension Engine {
                 + (folders.isEmpty ? "" : " Those whose names couldn't be found are kept under made-up names in "
                     + folders.joined(separator: " and ") + "."))
         }
+        // Looked at last: a lock that comes after this finds the group open, and closes it.
+        guard access.locks == stamp else {
+            closeGroup(name)
+            throw LockedMeanwhile(what: name)
+        }
         event("Unlocked \(name)", log: "unlocked a group")
         // What waited for it can upload now.
         passSoon()
@@ -177,12 +186,28 @@ extension Engine {
 
     /// One fingerprint: the group, and Shrug too if it is locked. PasswordNeeded when only the
     /// Shrug password can unlock the group now: no copy a fingerprint may open (the group came
-    /// from another Mac, or the Mac restarted), or you chose the password.
-    func unlockGroupWithTouchID(_ name: String, reason: String, timeout: TimeInterval = 60) throws {
+    /// from another Mac, or the Mac restarted), or you chose the password. `isOver` as for
+    /// `groupKeyWithTouchID`.
+    func unlockGroupWithTouchID(_ name: String, reason: String, timeout: TimeInterval = 60,
+                                isOver: () -> Bool = { false }) throws {
+        let (key, stamp) = try groupKeyWithTouchID(name, reason: reason, timeout: timeout, isOver: isOver)
+        try openGroup(name, key: key, stamp: stamp)
+    }
+
+    /// A group's key from its Touch ID copy: one fingerprint, which unlocks Shrug too if it is
+    /// locked. The group stays locked. `stamp` is `access.locks` when the finger was accepted.
+    /// PasswordNeeded as for `unlockGroupWithTouchID`.
+    ///
+    /// `context` holds a fingerprint already given: then nothing is shown. `isOver` closes the
+    /// prompt, and a fingerprint that comes after it opens nothing.
+    func groupKeyWithTouchID(_ name: String, reason: String, timeout: TimeInterval = 60, context: LAContext? = nil,
+                             isOver: () -> Bool = { false }) throws -> (key: SymmetricKey, stamp: Int) {
         guard let touch = groupTouch(name), touch.isEnrolled else { throw PasswordNeeded(group: name) }
-        let secret: Data
+        var secret = Data()
+        defer { Wipe.data(&secret) }
         do {
-            secret = Data(try touch.unlock(reason: reason, timeout: timeout))
+            secret = try context.map(touch.unlock(authenticated:))
+                ?? touch.unlock(reason: reason, timeout: timeout, isOver: isOver)
         } catch TouchIDError.invalidated {
             touch.remove()
             log("a group's Touch ID copy no longer opens (fingerprints changed?): the password makes a new one")
@@ -191,43 +216,59 @@ extension Engine {
             throw PasswordNeeded(group: name)
         }
         // Received once the finger is accepted, as for Shrug itself (see `opened`).
+        let stamp = access.locks
         let received = currentGeneration
+        // Asked after those are read: a lock from here on is seen by them.
+        if isOver() { throw TouchIDError.cancelled }
         guard secret.count == 96 else {
             touch.remove()
             throw PasswordNeeded(group: name)
         }
-        if !isUnlocked {
-            try opened(SymmetricKey(data: secret[0..<32]), SymmetricKey(data: secret[32..<64]), received: received)
-        }
+        let part = { SymmetricKey(data: secret.dropFirst(32 * $0).prefix(32)) }
+        if !isUnlocked { try opened(part(0), part(1), received: received) }
+        let known: KnownGroup
         do {
-            try openGroup(name, key: SymmetricKey(data: secret[64..<96]))
-        } catch is WrongGroupKey {
-            touch.remove()
-            throw PasswordNeeded(group: name)
+            known = try requireGroup(name)
         } catch {
             // No such group any more: its copy has nothing left to open.
-            if isUnlocked && knownGroup(name) == nil { touch.remove() }
+            if isUnlocked { touch.remove() }
             throw error
         }
+        let key = part(2)
+        // The copy is from an earlier group of the name.
+        guard GroupKeys.check(key) == known.record.check else {
+            touch.remove()
+            throw PasswordNeeded(group: name)
+        }
+        return (key, stamp)
+    }
+
+    /// The same from the Shrug password. The next one takes a fingerprint.
+    func groupKey(_ name: String, password: String, isOver: () -> Bool = { false }) throws -> (key: SymmetricKey, stamp: Int) {
+        let stamp = access.locks
+        let received = currentGeneration
+        if isOver() { throw TouchIDError.cancelled }
+        try unlock(password: password, received: received)
+        let key = try groupKey(try requireGroup(name), password: password)
+        enroll(group: name, key: key)
+        return (key, stamp)
     }
 
     /// `shrug unlock <group>`, and the menu: a fingerprint, or the Shrug password when one is
     /// given. Unlocks Shrug too if it is locked. PasswordNeeded when only the password will do.
-    public func unlockGroup(_ name: String, password: String?) throws {
+    /// `requester` as for `unlock`.
+    public func unlockGroup(_ name: String, password: String?, for requester: Requester? = nil) throws {
         guard paths.isSetUp else { throw ShrugError("Not set up yet: run ./setup") }
         if let password {
-            try unlock(password: password)
-            let key = try groupKey(try requireGroup(name), password: password)
-            enroll(group: name, key: key)
-            try openGroup(name, key: key)
-            return
+            let (key, stamp) = try groupKey(name, password: password)
+            return try openGroup(name, key: key, stamp: stamp)
         }
-        try requireGroupUnlocked(name, "unlock \(name)")
+        try requireGroupUnlocked(name, "unlock \(name)", for: requester)
     }
 
     /// For commands that need a group unlocked: at once when it is, otherwise one Touch ID
     /// prompt, which unlocks Shrug too if that is locked.
-    func requireGroupUnlocked(_ name: String, _ reason: String) throws {
+    func requireGroupUnlocked(_ name: String, _ reason: String, for requester: Requester?) throws {
         if isGroupOpen(name) { return }
         promptLock.lock()
         defer { promptLock.unlock() }
@@ -235,8 +276,12 @@ extension Engine {
         // While Shrug is locked only unlocking can tell whether there is such a group.
         if isUnlocked { _ = try requireGroup(name) }
         do {
-            try unlockGroupWithTouchID(name, reason: reason)
+            try asking.unlock(.group(name), name, for: requester) { asRequested, isOver in
+                try unlockGroupWithTouchID(name, reason: reason + asRequested, isOver: isOver)
+            }
         } catch let e as PasswordNeeded {
+            throw e
+        } catch let e as Refused {
             throw e
         } catch let e as ShrugError {
             throw e
@@ -246,16 +291,124 @@ extension Engine {
     }
 
     /// Locks one group: its keys leave memory, and what the system kept of its files goes on
-    /// the next open. Changes to its files that hadn't uploaded yet wait for the next unlock.
+    /// the next open. Files opened by themselves lock with it. Changes to its files that hadn't
+    /// uploaded yet wait for the next unlock.
     public func lockGroup(_ name: String) throws -> String {
+        // First, also when there is nothing to lock: an unlock received before this must not win.
+        let hadOpenFiles = access.lock(group: name)
         guard let store = store else { return "Shrug is locked, and every group with it" }
         _ = try requireGroup(name)
-        guard store.isOpen(name) else { return "\(name) is already locked" }
-        store.closeGroup(name)
-        replicator.forget()
-        dropCachedContents()
+        guard store.isOpen(name) || hadOpenFiles else { return "\(name) is already locked" }
+        closeGroup(name)
         event("Locked \(name)", log: "locked a group")
         return "Locked \(name)"
+    }
+
+    private func closeGroup(_ name: String) {
+        store?.closeGroup(name)
+        replicator.forget()
+        dropCachedContents()
+    }
+
+    // MARK: - One file
+
+    /// `shrug unlock <file>`: opens one file of a locked group to every program, to read, until it
+    /// is locked again. Its group stays locked. Takes a fingerprint, or the Shrug password when one
+    /// is given, and unlocks Shrug too if it is locked. PasswordNeeded when only the password will do.
+    /// `requester` as for `unlock`.
+    public func unlockFile(_ shownPath: String, password: String?, for requester: Requester? = nil) throws -> String {
+        guard paths.isSetUp else { throw ShrugError("Not set up yet: run ./setup") }
+        let path = GroupPath.stored(shownPath)
+        guard let group = GroupPath.group(of: path) else {
+            try unlock(password: password, for: requester)
+            try requireFile(path)
+            return "\(name(path)) is in the default group, which opens with Shrug"
+        }
+        if let password {
+            let stamp = access.locks
+            try unlock(password: password)
+            if let said = try alreadyOpen(path, in: group) { return said }
+            let key = try groupKey(try requireGroup(group), password: password)
+            enroll(group: group, key: key)
+            return try openFile(path, group: key, stamp: stamp)
+        }
+        promptLock.lock()
+        defer { promptLock.unlock() }
+        // While Shrug is locked only unlocking can tell whether there is such a file.
+        let shrugToo = !isUnlocked
+        if !shrugToo, let said = try alreadyOpen(path, in: group) { return said }
+        let shown = Engine.shown(paths.contract(paths.mount) + "/" + GroupPath.shown(path))
+        do {
+            let (key, stamp) = try asking.unlock(.file(path), shown, for: requester) { asRequested, isOver in
+                try groupKeyWithTouchID(group, reason: (shrugToo ? "unlock Shrug and " : "")
+                    + "unlock \(shown) for every program" + asRequested, isOver: isOver)
+            }
+            if let said = try alreadyOpen(path, in: group) { return said }
+            return try openFile(path, group: key, stamp: stamp)
+        } catch let e as TouchIDError {
+            throw ShrugError("\(name(path)) stayed locked: \(e)")
+        }
+    }
+
+    /// `shrug lock <file>`: takes back every way it was opened by itself. In an unlocked group the
+    /// whole group locks, since its key opens the file too.
+    public func lockFile(_ shownPath: String) throws -> String {
+        let path = GroupPath.stored(shownPath)
+        // First, as in `lockGroup`.
+        let wasOpen = access.lock(path: path)
+        guard let store = store else { return "Shrug is locked, and every file with it" }
+        try requireFile(path)
+        guard let group = GroupPath.group(of: path) else {
+            throw ShrugError("\(name(path)) is in the default group, which locks with Shrug: 'shrug lock' locks everything")
+        }
+        if store.isOpen(group) {
+            _ = try lockGroup(group)
+            return "Locked \(group): a single file can't be locked while its whole group is unlocked"
+        }
+        guard wasOpen else { return "\(name(path)) is already locked" }
+        event("Locked \(name(path))", log: "locked a file")
+        return "Locked \(name(path))"
+    }
+
+    /// Ends one entry of what is open by itself, chosen in the menu (see `OpenInfo.id`).
+    public func endAccess(_ id: Int) {
+        if let path = access.revoke(id) { event("Locked \(name(path))", log: "locked a file") }
+    }
+
+    /// A path as `shrug` takes it, safe to print, and whole so that it can be copied.
+    private func name(_ path: String) -> String { Engine.shown(GroupPath.shown(path), limit: .max) }
+
+    /// Throws unless there is such a file, in words.
+    func requireFile(_ path: String) throws {
+        guard let store = store else { throw ShrugError("Shrug is locked") }
+        if store.entry(path)?.kind == .file { return }
+        guard store.isDirectory(path) else {
+            throw ShrugError("There is no file at \(paths.contract(paths.mount))/\(name(path))")
+        }
+        throw ShrugError("\(name(path)) is a folder. Give the path of a file, or unlock the whole group: shrug unlock "
+            + (GroupPath.group(of: path) ?? GroupPath.defaultName))
+    }
+
+    /// What to say of a file that every program can read already. Nil: it's locked.
+    private func alreadyOpen(_ path: String, in group: String) throws -> String? {
+        try requireFile(path)
+        if isGroupOpen(group) { return "\(group) is unlocked, and \(name(path)) with it" }
+        return access.isUnlocked(path) ? "\(name(path)) is already unlocked for every program" : nil
+    }
+
+    private func openFile(_ path: String, group key: SymmetricKey, stamp: Int) throws -> String {
+        try access.add(.everyone, path, key: fileKey(path, group: key), signOnly: false, until: nil, stamp: stamp)
+        event("Unlocked \(name(path)) for every program", log: "unlocked a file")
+        return "Unlocked \(name(path)) for every program. 'shrug lock \(name(path))' locks it again, and so does locking Shrug."
+    }
+
+    /// See `Access.derive`.
+    func fileKey(_ path: String, group key: SymmetricKey) throws -> FileKey? {
+        do {
+            return try access.derive(path, group: key)
+        } catch StorageError.offline {
+            throw ShrugError("Can't reach the storage, and \(name(path)) isn't on this Mac")
+        }
     }
 
     // MARK: - Making, deleting, listing
@@ -310,14 +463,14 @@ extension Engine {
         }
         setKnownGroups((stateCopy()?.groups ?? []) + [KnownGroup(record: record, version: version)])
         enroll(group: name, key: key)
-        try openGroup(name, key: key)
+        try openGroup(name, key: key, stamp: access.locks)
         log("made a group")
         return "Made the group '\(name)', unlocked. Its folder is \(paths.contract(paths.mount))/\(name)."
     }
 
     /// Deletes a group that has nothing left in it, for every Mac.
-    public func deleteGroup(_ name: String) throws -> String {
-        try requireUnlocked("unlock to delete a group")
+    public func deleteGroup(_ name: String, for requester: Requester? = nil) throws -> String {
+        try requireUnlocked("unlock Shrug to delete a group", for: requester)
         _ = try requireGroup(name)
         replicator.pass(wait: true)
         guard let s = session() else { throw ShrugError("Shrug is locked") }
@@ -347,8 +500,8 @@ extension Engine {
     }
 
     /// `shrug group`: every group and whether it is unlocked.
-    public func groupList() throws -> String {
-        try requireUnlocked("unlock to list the groups")
+    public func groupList(for requester: Requester? = nil) throws -> String {
+        try requireUnlocked("unlock Shrug to list the groups", for: requester)
         let groups = groupInfos()
         let width = max(GroupPath.defaultName.count, groups.map(\.name.count).max() ?? 0)
         func line(_ name: String, _ state: String) -> String {

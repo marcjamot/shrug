@@ -1,12 +1,19 @@
+import Foundation
+
 /// What `shrug` is asked to do, read from its words before anything is sent to the app.
 public enum ShrugCommand: Equatable, Sendable {
     /// Print the help: asked for, or no command given (which is an error).
     case help(asked: Bool)
     case status
-    /// `group`: that group, and Shrug with it; nil is Shrug alone, which opens the default group.
-    case unlock(password: Bool, group: String? = nil)
-    /// `group`: only that group; nil locks everything.
-    case lock(group: String? = nil)
+    /// `group`: that group, and Shrug with it; `file`: one file of a locked group. Neither is
+    /// Shrug alone, which opens the default group.
+    case unlock(password: Bool, group: String? = nil, file: String? = nil)
+    /// Only that group or file; neither locks everything.
+    case lock(group: String? = nil, file: String? = nil)
+    /// Print a file.
+    case get(file: String)
+    /// Start a command with files in its environment.
+    case run(env: [EnvSecret], command: [String])
     case setup(Setup)
     /// `folder` is "local" or "remote" when one was picked; `group` the group when one was.
     case add(path: String, target: String?, folder: String?, group: String? = nil)
@@ -41,6 +48,25 @@ public enum ShrugCommand: Equatable, Sendable {
     }
 }
 
+/// A variable for `shrug run`'s command, and the file whose content it gets.
+public struct EnvSecret: Equatable, Sendable {
+    public let name: String
+    public let file: String
+
+    public init(name: String, file: String) {
+        self.name = name
+        self.file = file
+    }
+
+    /// A file's content as a variable holds it: without the newline that ends a text file. Nil if
+    /// it isn't text, or has a zero byte in it, which would end the variable there.
+    public static func value(of content: Data) -> String? {
+        let bytes = content.last == 0x0A ? content.dropLast() : content
+        let text = String(decoding: bytes, as: UTF8.self)
+        return !bytes.contains(0) && text.utf8.elementsEqual(bytes) ? text : nil
+    }
+}
+
 /// Why the words can't be read, in one line that points at the help.
 public struct ArgumentError: Error, Equatable {
     public let message: String
@@ -60,8 +86,10 @@ public enum Arguments {
 
     static let takes: [String: Takes] = [
         "status": Takes(),
-        "unlock": Takes(options: ["--password": false], words: ["group"]),
-        "lock": Takes(words: ["group"]),
+        "unlock": Takes(options: ["--password": false], words: ["group|file"]),
+        "lock": Takes(words: ["group|file"]),
+        "get": Takes(words: ["file"], required: 1),
+        "run": Takes(options: ["--env": true]), // read by `readRun`
         "group": Takes(words: ["list|create|delete", "name"]),
         "setup": Takes(options: Dictionary(uniqueKeysWithValues: ["--storage", "--bucket", "--path", "--region",
                                                                   "--device", "--profile"].map { ($0, true) })),
@@ -88,12 +116,24 @@ public enum Arguments {
                                        name) and --region <region> (gcs, if Google asks for one)
             """),
         ("unlock", """
-              unlock [<group>]         Unlock (Touch ID, or the Shrug password). The first unlock after
+              unlock [<group>|<file>]  Unlock (Touch ID, or the Shrug password). The first unlock after
                                        the Mac restarts takes the Shrug password. --password skips Touch ID.
-                                       Unlocking opens the default group; with <group>, that group too
+                                       Unlocking opens the default group; with <group>, that group too; with
+                                       <file> (prod/synced/kube/config), only that file in a locked group,
+                                       which every program can then read
             """),
         ("lock", """
-              lock [<group>]           Lock now: everything, or only <group>
+              lock [<group>|<file>]    Lock now: everything, or only <group>, or only <file>
+            """),
+        ("get", """
+              get <file>               Print a file from ~/Shrug. If its group is locked, Shrug asks you
+                                       first and names the program that asked
+            """),
+        ("run", """
+              run --env NAME=<file> -- <command>
+                                       Run <command> with the contents of <file> in the variable NAME (--env
+                                       can be given more than once). If the file's group is locked, Shrug
+                                       asks you first
             """),
         ("group", """
               group                    List the groups and whether each is unlocked. A group is a folder
@@ -150,6 +190,7 @@ public enum Arguments {
     /// anywhere among the words; -h or --help anywhere asks for the help.
     public static func read(_ all: [String]) -> Result<ShrugCommand, ArgumentError> {
         guard let name = all.first else { return .success(.help(asked: false)) }
+        if name == "run" { return readRun(all.dropFirst()) }
         if ["help", "-h", "--help"].contains(name) || all.contains("-h") || all.contains("--help") {
             return .success(.help(asked: true))
         }
@@ -191,8 +232,13 @@ public enum Arguments {
         let first = words.first
         switch name {
         case "status": return .success(.status)
-        case "unlock": return .success(.unlock(password: given["--password"] != nil, group: first))
-        case "lock": return .success(.lock(group: first))
+        case "unlock", "lock":
+            // Only a file's path has a "/" in it.
+            let isFile = first?.contains("/") == true
+            let (group, file) = isFile ? (nil, first) : (first, nil)
+            return .success(name == "lock" ? .lock(group: group, file: file)
+                : .unlock(password: given["--password"] != nil, group: group, file: file))
+        case "get": return .success(.get(file: words[0]))
         case "group":
             switch (first, words.count > 1 ? words[1] : nil) {
             case (nil, _), ("list", nil): return .success(.group(.list))
@@ -227,5 +273,65 @@ public enum Arguments {
         case "quit": return .success(.quit)
         default: return .success(.untrust(name: first)) // the last command left
         }
+    }
+
+    /// What comes after "--" is the command's own, whatever it looks like.
+    private static func readRun(_ words: ArraySlice<String>) -> Result<ShrugCommand, ArgumentError> {
+        var env: [EnvSecret] = []
+        var rest = words
+        while let word = rest.popFirst() {
+            switch word {
+            case "-h", "--help":
+                return .success(.help(asked: true))
+            case "--env":
+                guard let pair = rest.popFirst() else { return .failure(ArgumentError("--env needs a value")) }
+                let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                guard parts.count == 2, !parts[1].isEmpty else { return .failure(ArgumentError("'\(pair)' isn't NAME=<file>")) }
+                guard parts[0].wholeMatch(of: #/[A-Za-z_][A-Za-z0-9_]*/#) != nil else {
+                    return .failure(ArgumentError("'\(parts[0])' isn't a valid environment variable name"))
+                }
+                guard !env.contains(where: { $0.name == parts[0] }) else {
+                    return .failure(ArgumentError("\(parts[0]) is given twice"))
+                }
+                env.append(EnvSecret(name: parts[0], file: parts[1]))
+            case "--" where !env.isEmpty && !rest.isEmpty:
+                return .success(.run(env: env, command: Array(rest)))
+            case _ where word.hasPrefix("-") && word != "--":
+                return .failure(ArgumentError("run has no option \(word)"))
+            default:
+                return .failure(missing(env))
+            }
+        }
+        return .failure(missing(env))
+    }
+
+    private static func missing(_ env: [EnvSecret]) -> ArgumentError {
+        ArgumentError(env.isEmpty ? "run needs at least one --env NAME=<file>" : "run needs a command after --")
+    }
+
+    /// A file as ~/Shrug shows it ("prod/synced/kube/config"), from how it was typed: like that
+    /// already, or a path into the folder. Nil for a path to somewhere else. Only by its text:
+    /// looking it up would make Shrug ask. `mounts` are the ways to spell ~/Shrug.
+    public static func file(_ word: String, mounts: [String], home: String, folder: @autoclosure () -> String) -> String? {
+        let whole: String
+        if word.hasPrefix("/") {
+            whole = word
+        } else if word.hasPrefix("~/") {
+            whole = home + word.dropFirst()
+        } else if word.hasPrefix("./") || word.hasPrefix("../") {
+            whole = folder() + "/" + word
+        } else {
+            return word
+        }
+        func parts(_ path: String) -> [Substring] {
+            path.split(separator: "/").reduce(into: []) { parts, part in
+                if part == ".." { _ = parts.popLast() } else if part != "." { parts.append(part) }
+            }
+        }
+        let typed = parts(whole)
+        for mount in mounts.map(parts) where typed.starts(with: mount) && typed.count > mount.count {
+            return typed.dropFirst(mount.count).joined(separator: "/")
+        }
+        return nil
     }
 }

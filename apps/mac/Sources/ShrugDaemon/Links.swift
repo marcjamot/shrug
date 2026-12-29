@@ -339,8 +339,8 @@ extension Engine {
     /// `target` is the place as ~/Shrug shows it ("prod/synced/kube/config"), or without a
     /// group, which means the default one. `group` puts it in that group instead. The group
     /// must be unlocked, which asks for a fingerprint if it isn't.
-    func add(path: String, target: String?, cls: FileClass?, group: String? = nil) throws -> Outcome {
-        try requireUnlocked("unlock to add a link")
+    func add(path: String, target: String?, cls: FileClass?, group: String? = nil, for requester: Requester? = nil) throws -> Outcome {
+        try requireUnlocked("unlock Shrug to add a link", for: requester)
         try catchUp()
         guard let st = stateCopy() else { throw ShrugError("Shrug is locked") }
         guard st.profile != nil else { throw ShrugError("Pick a profile first: shrug use <name>") }
@@ -362,7 +362,7 @@ extension Engine {
             guard knownGroup(group) != nil else {
                 throw ShrugError("There is no group called '\(group)': 'shrug group create \(group)' makes it")
             }
-            try requireGroupUnlocked(group, "unlock \(group) to add a link")
+            try requireGroupUnlocked(group, "unlock \(group) to add a link", for: requester)
         }
         guard let store = store else { throw ShrugError("Shrug is locked") }
         let here = found(url, link.target)
@@ -392,8 +392,8 @@ extension Engine {
 
     /// Takes a link off this Mac only: the profile and your other Macs keep it, and nothing is
     /// put back at the path. `shrug use` offers it again.
-    func remove(path: String) throws -> String {
-        try requireUnlocked("unlock to remove a link")
+    func remove(path: String, for requester: Requester? = nil) throws -> String {
+        try requireUnlocked("unlock Shrug to remove a link", for: requester)
         // Not while a reconcile is between reading and saving what it placed.
         reconcileLock.lock()
         defer { reconcileLock.unlock() }
@@ -434,8 +434,8 @@ extension Engine {
     /// until asked; the paths you agreed to, possibly none). Where this Mac has its own file or
     /// link at one you agreed to, it moves aside to "<path>.old". Links you didn't agree to
     /// wait, and the next `shrug use` asks again.
-    func use(_ name: String?, approve: Set<String>? = nil) throws -> Outcome {
-        try requireUnlocked("unlock to choose a profile")
+    func use(_ name: String?, approve: Set<String>? = nil, for requester: Requester? = nil) throws -> Outcome {
+        try requireUnlocked("unlock Shrug to choose a profile", for: requester)
         if name != nil { try catchUp() }
         guard let s = session(), let st = stateCopy() else { throw ShrugError("Shrug is locked") }
         guard let name, !name.isEmpty else {
@@ -490,8 +490,8 @@ extension Engine {
     }
 
     /// Every link in the profile, one per line, with what's wrong with those that don't work.
-    func links() throws -> String {
-        try requireUnlocked("unlock to list the links")
+    func links(for requester: Requester? = nil) throws -> String {
+        try requireUnlocked("unlock Shrug to list the links", for: requester)
         let lines = linkInfos().map(\.listed)
         return lines.isEmpty ? "No links yet: 'shrug add <path>' makes one." : lines.joined(separator: "\n")
     }

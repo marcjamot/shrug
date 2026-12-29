@@ -142,6 +142,85 @@ final class FakeDisk: DiskImage, @unchecked Sendable {
     }
 }
 
+/// Stands in for the window: the test decides what each question is answered.
+final class FakePrompter: AccessPrompter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked: [AccessQuestion] = []
+    private var counts: [Int] = []
+    private var reply: ((AccessAnswer) -> Void)?
+    private var decide: (AccessQuestion) -> AccessAnswer?
+
+    /// Nil leaves the question open, for `answer`.
+    init(_ decide: @escaping (AccessQuestion) -> AccessAnswer?) { self.decide = decide }
+
+    convenience init(_ choice: AccessChoice) { self.init { _ in .allow(choice, .fingerprint) } }
+
+    func answering(_ decide: @escaping (AccessQuestion) -> AccessAnswer?) {
+        lock.lock()
+        self.decide = decide
+        lock.unlock()
+    }
+
+    /// Every question so far, in order.
+    var questions: [AccessQuestion] {
+        lock.lock()
+        defer { lock.unlock() }
+        return asked
+    }
+
+    /// What it was told about how many more wait, while a question showed.
+    var waitingCounts: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return counts
+    }
+
+    var isShowing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return reply != nil
+    }
+
+    /// Answers the question that was left open.
+    func answer(_ answer: AccessAnswer) {
+        lock.lock()
+        let reply = reply
+        lock.unlock()
+        reply?(answer)
+    }
+
+    func show(_ question: AccessQuestion, answer: @escaping (AccessAnswer) -> Void) {
+        lock.lock()
+        asked.append(question)
+        reply = answer
+        let decide = decide
+        lock.unlock()
+        if let now = decide(question) { answer(now) }
+    }
+
+    func waiting(_ count: Int) {
+        lock.lock()
+        counts.append(count)
+        lock.unlock()
+    }
+
+    func close() {
+        lock.lock()
+        reply = nil
+        lock.unlock()
+    }
+}
+
+/// Waits for something that happens on another thread, a few seconds at most.
+func eventually(_ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(10)
+    while !condition() {
+        guard Date() < deadline else { return false }
+        usleep(2000)
+    }
+    return true
+}
+
 /// One Mac: an engine with its own home folder, laid out like a real one (~/.shrug, ~/Shrug),
 /// driven through the virtual folder directly (no mount).
 ///
@@ -173,6 +252,9 @@ final class Mac {
         try? FileManager.default.createDirectory(at: paths.home, withIntermediateDirectories: true)
         engine = Engine(paths: paths, clock: clock.clock, touchID: touchID, chip: chip, screen: screen,
                         network: network, disk: disk)
+        // What the real Mac's programs have open is none of a test's business.
+        engine.holders = { _ in [] }
+        engine.asking.pace = 0.01
     }
 
     var fs: VaultFS { engine.fs }
@@ -320,6 +402,63 @@ class ShrugTestCase: XCTestCase {
         try FileManager.default.removeItem(at: url)
         try data.write(to: url)
     }
+}
+
+extension Engine {
+    /// The answer to a request that this test process sends over the socket.
+    func answer(_ request: IPCRequest) throws -> IPCResponse {
+        var ends: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0 else { throw POSIXError(.EMFILE) }
+        defer { ends.forEach { close($0) } }
+        return handle(request, from: IPCConnection(ends[0]))
+    }
+}
+
+/// Macs with groups.
+extension ShrugTestCase {
+    var config: String { "prod/synced/kube/config" }
+
+    /// A set-up Mac with Touch ID, the group prod (unlocked) and a file in it.
+    func macWithProd(_ name: String = "a", touch: FakeTouchID? = FakeTouchID(), screen: ScreenWatch = ScreenWatch { nil },
+                     network: NetworkWatch = NetworkWatch { nil }) throws -> (Mac, FakeTouchID) {
+        let a = mac(name, touchID: touch, screen: screen, network: network)
+        _ = try a.engine.setup(storage, nil, password: password, deviceName: name, create: try !hasVault())
+        _ = try a.engine.createGroup("prod", password: password)
+        try a.mkdirs("prod/synced/kube")
+        try a.write(config, Data("prod cluster".utf8))
+        a.sync()
+        return (a, touch ?? FakeTouchID())
+    }
+
+    /// A second Mac that joins the vault, with Touch ID.
+    func joining(_ name: String = "b") throws -> (Mac, FakeTouchID) {
+        let touch = FakeTouchID()
+        let b = mac(name, touchID: touch)
+        _ = try b.engine.setup(storage, nil, password: password, deviceName: name, create: false)
+        return (b, touch)
+    }
+
+    /// A Mac that sets the vault up before `macWithProd` joins it as "a": it knows no group yet.
+    func joiningLater() throws -> (Mac, FakeTouchID) {
+        let touch = FakeTouchID()
+        let b = mac("b", touchID: touch)
+        _ = try b.engine.setup(storage, nil, password: password, deviceName: "b", create: true)
+        b.sync()
+        return (b, touch)
+    }
+
+    func hasVault() throws -> Bool {
+        FileManager.default.fileExists(atPath: bucket.appendingPathComponent(VaultKeys.keyringKey).path)
+    }
+
+    func groups(_ m: Mac) -> [GroupInfo] { m.engine.status().groups ?? [] }
+
+    func isRefused<T>(_ result: Result<T, NFSStat>) -> Bool {
+        if case .failure(.acces) = result { return true }
+        return false
+    }
+
+    func home(_ m: Mac) -> String { m.paths.contract(m.paths.mount) }
 }
 
 /// Copies a folder as a crash at this moment would leave it on the disk: a file with two names

@@ -8,7 +8,8 @@ import Foundation
 ///     ~/.shrug      Shrug's own state: keys, encrypted copies, the disk's image, settings, log
 ///
 /// Environment overrides let everything run in a throwaway folder for testing:
-/// SHRUG_STATE_DIR, SHRUG_MOUNT_DIR, SHRUG_DISK_DIR, SHRUG_HOME_DIR, SHRUG_SOCKET.
+/// SHRUG_STATE_DIR, SHRUG_MOUNT_DIR, SHRUG_DISK_DIR, SHRUG_HOME_DIR, SHRUG_SOCKET,
+/// SHRUG_AGENT_SOCKET.
 public struct ShrugPaths: Sendable {
     public let state: URL
     public let mount: URL
@@ -18,12 +19,15 @@ public struct ShrugPaths: Sendable {
     public let home: URL
     /// Unix socket the command line uses to talk to the app.
     public let socket: String
+    /// Unix socket where ssh finds Shrug's SSH agent (`IdentityAgent` or SSH_AUTH_SOCK).
+    public let agentSocket: String
 
-    public init(state: URL, mount: URL, home: URL, socket: String, disk: URL? = nil) {
+    public init(state: URL, mount: URL, home: URL, socket: String, agentSocket: String? = nil, disk: URL? = nil) {
         self.state = state
         self.mount = mount
         self.home = home
         self.socket = socket
+        self.agentSocket = agentSocket ?? state.appendingPathComponent("agent.sock").path
         self.disk = disk ?? home.appendingPathComponent("ShrugDisk")
     }
 
@@ -35,7 +39,8 @@ public struct ShrugPaths: Sendable {
         let mount = env["SHRUG_MOUNT_DIR"].map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent("Shrug")
         let socket = env["SHRUG_SOCKET"] ?? state.appendingPathComponent("shrug.sock").path
         let disk = env["SHRUG_DISK_DIR"].map { URL(fileURLWithPath: $0) }
-        return ShrugPaths(state: state, mount: mount, home: home, socket: socket, disk: disk)
+        return ShrugPaths(state: state, mount: mount, home: home, socket: socket,
+                          agentSocket: env["SHRUG_AGENT_SOCKET"], disk: disk)
     }
 
     /// The format of everything in here (see Migrations).

@@ -31,14 +31,23 @@ public protocol TouchIDKeyStore {
     var isEnrolled: Bool { get }
     func enroll(secret: Data) throws
     /// Shows the Touch ID prompt with `reason` ("Shrug is trying to <reason>"). Blocks until
-    /// answered, or cancels the prompt after `timeout` seconds. Throws a TouchIDError.
-    func unlock(reason: String, timeout: TimeInterval) throws -> Data
+    /// answered, or closes the prompt: after `timeout` seconds, or once `isOver`, asked a few
+    /// times a second, says that nobody needs the answer any more. Throws a TouchIDError.
+    func unlock(reason: String, timeout: TimeInterval, isOver: () -> Bool) throws -> Data
+    /// The same with a fingerprint that `context` has just accepted: shows nothing.
+    func unlock(authenticated context: LAContext) throws -> Data
     func remove()
     /// Another copy kept beside this one under `tag`, with its own fingerprint prompt: a
     /// group's. The tag is all that tells the copies apart, and says nothing by itself.
     func copy(_ tag: String) -> TouchIDKeyStore
     /// Removes every such copy whose tag isn't in `tags`.
     func removeCopies(except tags: Set<String>)
+}
+
+extension TouchIDKeyStore {
+    public func unlock(reason: String, timeout: TimeInterval) throws -> Data {
+        try unlock(reason: reason, timeout: timeout, isOver: { false })
+    }
 }
 
 /// Keeps a copy of the vault keys that only this Mac's Secure Enclave can open, and only
@@ -110,16 +119,9 @@ public struct TouchIDStore: TouchIDKeyStore {
         try JSONFile.save(blob, to: url)
     }
 
-    public func unlock(reason: String, timeout: TimeInterval = 60) throws -> Data {
-        guard TouchIDStore.available else { throw TouchIDError.usePassword("Touch ID is not available") }
-        guard let blob = try? JSONFile.load(Blob.self, from: url), blob.policy == TouchIDStore.policy
-        else { throw TouchIDError.invalidated }
+    public func unlock(reason: String, timeout: TimeInterval, isOver: () -> Bool) throws -> Data {
         // Before anything that could show a prompt.
-        guard blob.usable(in: boot.current()) else {
-            throw TouchIDError.usePassword("this is the first unlock since the Mac restarted")
-        }
-        guard let box = EnclaveBox(key: blob.seKey, ephemeral: blob.ephemeral, sealed: blob.sealed)
-        else { throw TouchIDError.invalidated }
+        let box = try usableBox()
 
         // Asking for the fingerprint first gives clear answers (fallback, cancel, lockout) and
         // offers the Shrug password instead of the Mac's. The Secure Enclave then accepts the
@@ -134,11 +136,33 @@ public struct TouchIDStore: TouchIDKeyStore {
         context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { ok, error in
             answer.finish(ok ? nil : error ?? TouchIDError.cancelled)
         }
-        guard let failure = answer.wait(timeout) else {
+        let failure: Answer.Failure
+        do {
+            failure = try answer.wait(timeout, isOver)
+        } catch {
             context.invalidate()
-            throw TouchIDError.timedOut
+            throw error
         }
         if let error = failure.error { throw TouchIDStore.classify(error) }
+        return try open(box, context)
+    }
+
+    public func unlock(authenticated context: LAContext) throws -> Data { try open(usableBox(), context) }
+
+    /// The copy, if a fingerprint may open it now.
+    private func usableBox() throws -> EnclaveBox {
+        guard TouchIDStore.available else { throw TouchIDError.usePassword("Touch ID is not available") }
+        guard let blob = try? JSONFile.load(Blob.self, from: url), blob.policy == TouchIDStore.policy
+        else { throw TouchIDError.invalidated }
+        guard blob.usable(in: boot.current()) else {
+            throw TouchIDError.usePassword("this is the first unlock since the Mac restarted")
+        }
+        guard let box = EnclaveBox(key: blob.seKey, ephemeral: blob.ephemeral, sealed: blob.sealed)
+        else { throw TouchIDError.invalidated }
+        return box
+    }
+
+    private func open(_ box: EnclaveBox, _ context: LAContext) throws -> Data {
         do {
             return try box.open(label: TouchIDStore.info, context: context)
         } catch {
@@ -215,11 +239,15 @@ private final class Answer: @unchecked Sendable {
         done.signal()
     }
 
-    /// Nil on timeout; otherwise the error, if there was one.
-    func wait(_ timeout: TimeInterval) -> Failure? {
-        guard done.wait(timeout: .now() + timeout) == .success else { return nil }
+    /// Throws `timedOut`, or `cancelled` once `isOver`.
+    func wait(_ timeout: TimeInterval, _ isOver: () -> Bool) throws -> Failure {
+        let deadline = DispatchTime.now() + timeout
+        while done.wait(timeout: min(deadline, .now() + 0.2)) != .success {
+            if isOver() { throw TouchIDError.cancelled }
+            if .now() >= deadline { throw TouchIDError.timedOut }
+        }
         lock.lock()
         defer { lock.unlock() }
-        return result
+        return result ?? Failure(error: TouchIDError.cancelled)
     }
 }
